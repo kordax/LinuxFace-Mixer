@@ -410,13 +410,13 @@ class DestinationMixin:
 
     def test_destination_font_follows_matrix_and_remote_changes(self):
         from PySide6.QtGui import QColor, QPalette
-        from openface_mixer import model
+        from openface_mixer import model, theme
 
         strip = self.w.strips["play:0"]
         def color():
             return strip.destination.palette().color(QPalette.ButtonText)
 
-        green = QColor("#56e39f")
+        green = QColor(theme.current().ok)
         pair = 2
         self.w.select_strip_output(strip, pair)
         self.w.set_send_at("play", strip.channels, pair, None)

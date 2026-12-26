@@ -14,7 +14,7 @@ import os
 import re
 import shutil
 import subprocess
-import time
+from datetime import datetime
 from pathlib import Path
 
 from . import __version__
@@ -33,6 +33,7 @@ CHANNELS = (
 # on the old branch, follow the new one.
 RENAMED = {"desktop-audio": "dev"}
 RELEASE = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
+BACKUP_STAMP = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{6}(?:-\d{6})?(?:-\d+)?$")
 KEEP_BACKUPS = 3             # config backups kept, one is made before every update
 
 
@@ -155,15 +156,34 @@ def check(src, installed, releases=True, quiet=False, branch=BRANCH):
     return release, log.splitlines() if log else []
 
 
+def _ignore_transient(_dirpath, names):
+    return [n for n in names if n.endswith(".tmp") or n.endswith(".lock")]
+
+
+def _backup_timestamp():
+    return datetime.now().strftime("%Y-%m-%d-%H%M%S-%f")
+
+
 def backup_config():
-    """Copy the config directory beside itself, and keep only the newest KEEP_BACKUPS copies."""
+    """Copy the config directory beside itself (skipping transient .tmp/.lock files and using
+    a microsecond unique suffix to prevent FileExistsError), keeping only the newest
+    KEEP_BACKUPS copies."""
     if not CONFIG_DIR.is_dir():
         return None
-    dest = CONFIG_DIR.with_name(f"{CONFIG_DIR.name}.backup-{time.strftime('%Y-%m-%d-%H%M%S')}")
-    shutil.copytree(CONFIG_DIR, dest)
-    # the time stamps sort by age; a folder that isn't named exactly like a backup is left alone
-    stamp = "-".join("[0-9]" * n for n in (4, 2, 2, 6))
-    for old in sorted(CONFIG_DIR.parent.glob(f"{CONFIG_DIR.name}.backup-{stamp}"))[:-KEEP_BACKUPS]:
+    prefix = f"{CONFIG_DIR.name}.backup-"
+    base = f"{prefix}{_backup_timestamp()}"
+    dest = CONFIG_DIR.with_name(base)
+    n = 1
+    while dest.exists():
+        dest = CONFIG_DIR.with_name(f"{base}-{n}")
+        n += 1
+    shutil.copytree(CONFIG_DIR, dest, ignore=_ignore_transient)
+    # Time stamps sort chronologically; folders not matching the backup naming pattern are kept.
+    backups = sorted(
+        p for p in CONFIG_DIR.parent.iterdir()
+        if p.name.startswith(prefix) and BACKUP_STAMP.fullmatch(p.name[len(prefix):])
+    )
+    for old in backups[:-KEEP_BACKUPS]:
         shutil.rmtree(old, ignore_errors=True)
     return dest
 

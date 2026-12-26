@@ -20,10 +20,12 @@ With TotalMix FX effects (802, original UFX, UCX II): FX Send on inputs and play
 FX Return on outputs, and on the UCX II's outputs a button for the Room EQ. The UFX II, III and +
 also have input FX Send and output FX Return controls.
 """
+import html
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
-    QVBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
+    QPushButton, QSlider, QSpinBox, QVBoxLayout,
 )
 
 from . import fireface400 as ff400
@@ -31,8 +33,65 @@ from . import fireface800 as ff800
 from . import fireface802 as ff
 from . import fx
 from . import ucx2, ufx, ufx2, ufx3, ufxplus
+from .devices import UFX_INPUT_DEVICES
 from .fx_panels import LevelKnob, ValueKnob
+from . import theme
 from .theme import key_label, px
+
+
+def supports_width(dev):
+    """True if dev supports per-pair stereo width in channel settings and matrix computation."""
+    return (bool(getattr(dev, "supports_width", False))
+            or dev.key in UFX_INPUT_DEVICES or dev.key == "ucx2")
+
+
+def clamp_popup(popup, pos):
+    """Move popup to pos, clamped inside the screen's available geometry so it never clips."""
+    popup.adjustSize()
+    screen = QApplication.screenAt(pos) or popup.screen() or QApplication.primaryScreen()
+    if screen is None:
+        popup.move(pos)
+        return
+    geo = screen.availableGeometry()
+    w, h = popup.width(), popup.height()
+    x = max(geo.left(), min(pos.x(), geo.right() - w + 1))
+    y = max(geo.top(), min(pos.y(), geo.bottom() - h + 1))
+    popup.move(x, y)
+
+
+class _NoWheelDoubleSpinBox(QDoubleSpinBox):
+    """Preamp gain box: ignores scroll wheel and commits typed text only on Enter/focus-out."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setKeyboardTracking(False)
+
+    def wheelEvent(self, e):
+        e.ignore()
+
+
+class _NoWheelSpinBox(QSpinBox):
+    """Integer control box: ignores scroll wheel and commits typed text only on Enter/focus-out."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setKeyboardTracking(False)
+
+    def wheelEvent(self, e):
+        e.ignore()
+
+
+class _BalanceSlider(QSlider):
+    """Horizontal balance slider: ignores accidental wheel moves and double-click centres."""
+
+    def wheelEvent(self, e):
+        e.ignore()
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.setValue(0)
+        else:
+            super().mouseDoubleClickEvent(e)
 
 
 class ChannelSettings(QFrame):
@@ -41,20 +100,25 @@ class ChannelSettings(QFrame):
     stereo_requested = Signal(bool)
 
     def __init__(self, dev, settings, kind, channels, title, parent=None, input_mix=None,
-                 stereo_available=False):
+                 stereo_available=False, mix=None):
         """settings: the device settings dict (st["hw"]), edited in place."""
         super().__init__(parent, Qt.Popup)
+        spec = theme.current()
         self.setObjectName("chansettings")
-        self.setStyleSheet("QFrame#chansettings{background:#040e16;border:1px solid "
-                           f"rgba(255,255,255,0.16);border-radius:{px(8)}px}}")
+        self.setStyleSheet(
+            f"QFrame#chansettings{{background:{spec.panel};"
+            f"border:1px solid {spec.hair_strong};border-radius:{px(spec.radius_lg)}px}}")
+        self.dev = dev
         self.s = settings
         self.kind = kind
-        self.channels = channels
+        self.channels = list(channels)
         self.input_mix = input_mix
+        self._mismatch_checks = []
         lay = QVBoxLayout(self)
         lay.setContentsMargins(px(12), px(10), px(12), px(12))
         lay.setSpacing(px(8))
-        lay.addWidget(QLabel(f"<b>{title}</b> <span style='color:#7d9299'>settings</span>"))
+        lay.addWidget(QLabel(f"<b>{html.escape(title)}</b> "
+                             f"<span style='color:{spec.dim}'>settings</span>"))
         if input_mix is not None:
             stereo = QCheckBox("Stereo")
             stereo.setChecked(len(channels) == 2)
@@ -79,15 +143,40 @@ class ChannelSettings(QFrame):
                 self._build_ufx_level(lay, "output_fx_return", "FX Return")
             elif input_mix is not None:
                 lay.addWidget(QLabel("Playback FX Send is not supported yet"))
-        if input_mix is not None and len(channels) == 2:
+        width_mix = input_mix if input_mix is not None else (
+            mix if mix is not None and supports_width(dev) else None)
+        if width_mix is not None and kind in ("in", "play") and len(channels) == 2:
             pair = channels[0] // 2
-            widths = input_mix["input_width" if kind == "in" else "play_width"]
+            widths = width_mix["input_width" if kind == "in" else "play_width"]
             knob = ValueKnob("Width", -1.0, 1.0, widths[pair], 1.0,
                              step=0.01)
             knob.setToolTip("Mixer routing width: 1 stereo, 0 mono, -1 swapped. "
                             "Does not change the hardware FX send.\n" + knob.toolTip())
             knob.changed.connect(lambda value: self._set(widths, [pair], value))
             lay.addWidget(knob)
+        self._mismatch_label = QLabel()
+        self._mismatch_label.setObjectName("hint")
+        self._mismatch_label.setWordWrap(True)
+        lay.addWidget(self._mismatch_label)
+        self._update_mismatch()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        clamp_popup(self, self.pos())
+
+    def _track_mismatch(self, label, values, indices):
+        if len(indices) > 1:
+            self._mismatch_checks.append((label, values, list(indices)))
+
+    def _update_mismatch(self):
+        diff = [label for label, values, indices in self._mismatch_checks
+                if any(values[i] != values[indices[0]] for i in indices[1:])]
+        if diff:
+            self._mismatch_label.setText(
+                f"Note: L and R differ for {', '.join(diff)}; editing sets both.")
+            self._mismatch_label.show()
+        else:
+            self._mismatch_label.hide()
 
     def _build_fx(self, lay, model):
         """FX Send (inputs, playback) or FX Return (outputs), as in TotalMix's channel settings;
@@ -156,16 +245,18 @@ class ChannelSettings(QFrame):
         return len(sides)
 
     def _combo(self, grid, row, label, items, values, indices):
+        self._track_mismatch(label, values, indices)
         grid.addWidget(key_label(label), row, 0)
         combo = QComboBox()
         combo.addItems(items)
-        combo.setCurrentIndex(values[indices[0]])
+        combo.setCurrentIndex(max(0, min(len(items) - 1, int(values[indices[0]]))))
         combo.currentIndexChanged.connect(lambda i: self._set(values, indices, i))
         grid.addWidget(combo, row, 1)
         return row + 1
 
     def _gain(self, grid, row, values, indices, maximum, step=0.5, scale=1, normalize=None):
         """A gain control in dB for values stored in units of 1/scale dB."""
+        self._track_mismatch("Gain", values, indices)
         if self.input_mix is not None:
             knob = ValueKnob("Gain", 0.0, maximum, values[indices[0]] / scale,
                              0.0, step=step, unit="dB")
@@ -177,7 +268,7 @@ class ChannelSettings(QFrame):
             grid.addWidget(knob, row, 0, 1, 2)
             return row + 1
         grid.addWidget(key_label("Gain"), row, 0)
-        gain = QDoubleSpinBox()
+        gain = _NoWheelDoubleSpinBox()
         gain.setRange(0.0, maximum)
         gain.setSingleStep(step)
         gain.setDecimals(1 if step < 1 else 0)
@@ -193,9 +284,47 @@ class ChannelSettings(QFrame):
         grid.addWidget(gain, row, 1)
         return row + 1
 
+    def _balance(self, grid, row, values, indices):
+        """Output balance control (-100..+100) with synced slider and spinbox."""
+        self._track_mismatch("Balance", values, indices)
+        grid.addWidget(key_label("Balance"), row, 0)
+        holder = QHBoxLayout()
+        holder.setSpacing(px(6))
+        val = max(-100, min(100, int(round(values[indices[0]]))))
+        slider = _BalanceSlider(Qt.Horizontal)
+        slider.setRange(-100, 100)
+        slider.setValue(val)
+        slider.setMinimumWidth(px(76))
+        slider.setToolTip("Output balance (-100 L to +100 R) · double-click to centre")
+        slider.setAccessibleName("Output balance slider")
+        spin = _NoWheelSpinBox()
+        spin.setRange(-100, 100)
+        spin.setValue(val)
+        spin.setAccessibleName("Output balance")
+
+        def update_balance(v):
+            v = max(-100, min(100, int(v)))
+            if slider.value() != v:
+                slider.blockSignals(True)
+                slider.setValue(v)
+                slider.blockSignals(False)
+            if spin.value() != v:
+                spin.blockSignals(True)
+                spin.setValue(v)
+                spin.blockSignals(False)
+            self._set(values, indices, v)
+
+        slider.valueChanged.connect(update_balance)
+        spin.valueChanged.connect(update_balance)
+        holder.addWidget(slider, 1)
+        holder.addWidget(spin)
+        grid.addLayout(holder, row, 1)
+        return row + 1
+
     def _check(self, grid, row, label, values, indices):
+        self._track_mismatch(label, values, indices)
         box = QCheckBox(label)
-        box.setChecked(values[indices[0]])
+        box.setChecked(bool(values[indices[0]]))
         box.toggled.connect(lambda on: self._set(values, indices, on))
         grid.addWidget(box, row, 0, 1, 2)
         return row + 1
@@ -274,6 +403,24 @@ class ChannelSettings(QFrame):
             row = self._check(grid, row, "Pad", s["pad"], inst)
             row = self._gain(grid, row, s["line_gain"], inst, ff400.LINE_GAIN_MAX / 2, scale=2)
 
+    @staticmethod
+    def _ucx2_indices(values, channels, total, phones_only=False):
+        """Map channel list to indices in a UCX II per-channel, per-pair, or phones list."""
+        n = len(values)
+        if n == total:
+            return [c for c in channels if 0 <= c < n]
+        if n == total // 2:
+            return list(dict.fromkeys(c // 2 for c in channels if 0 <= c // 2 < n))
+        if phones_only:
+            phones = getattr(ucx2, "PHONES_PAIRS", (3,))
+            if n == 2 * len(phones):
+                chans = [2 * p + s for p in phones for s in (0, 1)]
+                return [chans.index(c) for c in channels if c in chans]
+            if n == len(phones):
+                return list(dict.fromkeys(phones.index(c // 2) for c in channels
+                                          if c // 2 in phones))
+        return [c for c in channels if 0 <= c < n]
+
     def _build_ucx2(self, grid):
         kind, channels = self.kind, self.channels
         part = self.s["in" if kind == "in" else "out"]
@@ -281,7 +428,9 @@ class ChannelSettings(QFrame):
         if kind == "in":
             analog = [c for c in channels if c < ucx2.N_ANALOG_IN]
             if analog:
-                row = self._gain(grid, row, part["gain"], analog, ucx2.gain_max(analog[0]))
+                step = 1.0 if analog[0] in ucx2.MIC_INPUTS else 0.5
+                row = self._gain(grid, row, part["gain"], analog, ucx2.gain_max(analog[0]),
+                                 step=step)
             mic = [ucx2.MIC_INPUTS.index(c) for c in channels if c in ucx2.MIC_INPUTS]
             if mic:
                 row = self._check(grid, row, "48V phantom power", part["p48"], mic)
@@ -296,11 +445,46 @@ class ChannelSettings(QFrame):
                 row = self._check(grid, row, "Autoset", part["autoset"], auto)
                 grid.itemAtPosition(row - 1, 0).widget().setToolTip(
                     "Lowers the gain automatically before the input clips")
+            if "ms_proc" in part:
+                idxs = self._ucx2_indices(part["ms_proc"], channels, ucx2.N_IN)
+                if idxs:
+                    row = self._check(grid, row, "M/S Proc", part["ms_proc"], idxs)
+                    box = grid.itemAtPosition(row - 1, 0).widget()
+                    box.setEnabled(len(channels) == 2)
+                    box.setToolTip(
+                        "Mid/Side matrix decoding for a stereo input pair" if len(channels) == 2
+                        else "Link this pair to stereo to enable M/S Proc")
         else:
             analog = [c for c in channels if c < ucx2.N_LINE_OUT + 2]
             if analog:
                 items = ucx2.OUT_LEVELS if analog[0] < ucx2.N_LINE_OUT else ucx2.PHONES_LEVELS
                 row = self._combo(grid, row, "Level", items, part["level"], analog)
+            if "balance" in part:
+                idxs = self._ucx2_indices(part["balance"], channels, ucx2.N_OUT)
+                if idxs:
+                    row = self._balance(grid, row, part["balance"], idxs)
+            if "loopback" in part:
+                idxs = self._ucx2_indices(part["loopback"], channels, ucx2.N_OUT)
+                if idxs:
+                    row = self._check(grid, row, "Loopback", part["loopback"], idxs)
+                    grid.itemAtPosition(row - 1, 0).widget().setToolTip(
+                        "Routes this hardware output back into the matching software input")
+            if "mono" in part:
+                idxs = self._ucx2_indices(part["mono"], channels, ucx2.N_OUT)
+                if idxs:
+                    row = self._check(grid, row, "Mono", part["mono"], idxs)
+                    grid.itemAtPosition(row - 1, 0).widget().setToolTip(
+                        "Sums left and right channels to mono on this output")
+            if "crossfeed" in part:
+                cf_allowed = getattr(ucx2, "CROSSFEED_OUTPUTS", None)
+                cf_chans = ([c for c in channels if c in cf_allowed]
+                            if cf_allowed is not None else channels)
+                idxs = self._ucx2_indices(part["crossfeed"], cf_chans, ucx2.N_OUT,
+                                          phones_only=cf_allowed is None)
+                if idxs:
+                    items = getattr(ucx2, "CROSSFEED_LEVELS",
+                                    ("Off", "1", "2", "3", "4", "5"))
+                    row = self._combo(grid, row, "Crossfeed", items, part["crossfeed"], idxs)
 
     def _build_ufx3(self, grid):
         kind, channels = self.kind, self.channels
@@ -399,4 +583,5 @@ class ChannelSettings(QFrame):
     def _set(self, values, indices, v):
         for i in indices:
             values[i] = v
+        self._update_mismatch()
         self.changed.emit()

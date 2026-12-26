@@ -7,5 +7,6 @@ Comment=TotalMix-style mixer and settings for RME audio interfaces
 Exec="@BINDIR@/openface-mixer"
 Icon=openface-mixer
 Terminal=false
+StartupWMClass=openface-mixer
 Categories=AudioVideo;Audio;Mixer;
 Keywords=RME;Digiface;Fireface;HDSPe;RayDAT;TotalMix;ADAT;mixer;

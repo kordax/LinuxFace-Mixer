@@ -5,6 +5,8 @@ These are what the ARC USB's keys and encoder drive. Pure Python, no Qt. They li
 st["control_room"] (not in MIX_KEYS, so presets don't recall them, as in TotalMix) and are applied
 on top of the gain matrix and output masters that model.py computes, by apply().
 """
+import math
+
 from .model import (
     FADER_MAX_DB, FADER_MIN_DB, N_IN, N_PAIRS, N_SRC, NEG_INF, db2lin, get_strip_db, is_index,
     is_num, parse_key, set_strip_db, strip_key,
@@ -16,6 +18,10 @@ ENCODER_TARGETS = ("main", "phones", "phones2")    # Main Out, the first and the
 # ARC key can point the encoder at
 NO_PAIR = -1              # no Main Out or Speaker B pair assigned
 MAX_PHONES = 4            # as TotalMix
+# Constant-power pan compensation (-3.01 dB per side) so mono talkback sent to L+R stays at
+# 0 dB acoustic power instead of a +3 dB dual-mono boost.
+TALKBACK_PAN_LAW = math.sqrt(0.5)
+FX_MIN_DB = -65.0
 # 2: the Speaker B pair is silent while Speaker B is off
 # 3: several Phones pairs; Talkback goes to them, and talkback_dests are further outputs
 CR_VERSION = 3
@@ -35,8 +41,9 @@ def default_control_room(phones=N_PAIRS - 1):
         "talkback_src": 0,        # hardware input channel used as the talkback mic
         "talkback_dests": [],     # output pairs that get Talkback besides the Phones
         "talkback_dim_db": -20.0,  # other signals on the talkback outputs while talking
+        "talkback_gain": 0.0,     # dB relative to constant-power center (-3.01 dB per side)
         "ext_in": False,
-        "ext_src": 0,             # left channel of the hardware input pair for External Input
+        "ext_src": 0,             # left (even) channel of the hardware input pair for External In
         "encoder": "main",        # what the ARC encoder controls, see ENCODER_TARGETS
         "version": CR_VERSION,
     }
@@ -58,43 +65,140 @@ def control_room(st, phones=None):
     return cr
 
 
-def load(st, phones):
-    """The control room of a state just read from disk: completed as in control_room(), with
-    anything of the wrong type or out of range (a damaged or hand-edited file) put back to its
-    default, and Talkback off, which never survives a restart."""
-    def pair(v):
-        return is_index(v, N_PAIRS)
+def _device_limits(dev=None, max_in=None, max_pairs=None):
+    valid_in = valid_pairs = None
+    if dev is not None:
+        valid_in = set(dev.all_channels("in"))
+        valid_pairs = {c // 2 for c in dev.all_channels("out")}
+        if max_in is None:
+            max_in = (max(valid_in) + 1) if valid_in else 0
+        if max_pairs is None:
+            max_pairs = (max(valid_pairs) + 1) if valid_pairs else 0
+    n_in = N_IN if max_in is None else max(0, min(N_IN, int(max_in)))
+    n_pairs = N_PAIRS if max_pairs is None else max(0, min(N_PAIRS, int(max_pairs)))
+    return n_in, n_pairs, valid_in, valid_pairs
 
-    def pairs(v):
-        return isinstance(v, list) and all(pair(p) for p in v)
+
+def sanitize(cr, phones=N_PAIRS - 1, dev=None, max_in=None, max_pairs=None):
+    """Validate and sanitize a control room dict in place (returning a clean dict), checking
+    types, ranges, device channel limits, even ext_src pairs, and rejecting overlaps between
+    main, main_b and phones."""
+    n_in, n_pairs, valid_in, valid_pairs = _device_limits(dev, max_in, max_pairs)
+
+    def pair_ok(v):
+        if not is_index(v, n_pairs):
+            return False
+        return valid_pairs is None or v in valid_pairs
+
+    def pairs_ok(v):
+        return isinstance(v, list) and all(pair_ok(p) for p in v)
+
+    def in_ok(v):
+        if not is_index(v, n_in):
+            return False
+        return valid_in is None or v in valid_in
+
+    def ext_ok(v):
+        if not (is_index(v, max(0, n_in - 1)) and v % 2 == 0):
+            return False
+        return valid_in is None or (v in valid_in and (v + 1) in valid_in)
 
     def cut(v):
         return is_num(v) and v <= 0
 
-    valid = {
-        "main": lambda v: type(v) is int and v == NO_PAIR or pair(v),
-        "main_b": lambda v: type(v) is int and v == NO_PAIR or pair(v),
-        "phones": lambda v: pairs(v) and len(v) <= MAX_PHONES,
-        "talkback_src": lambda v: is_index(v, N_IN), "ext_src": lambda v: is_index(v, N_IN - 1),
-        "talkback_dests": pairs, "dim_db": cut, "talkback_dim_db": cut,
-        "recall_db": lambda v: is_num(v) and FADER_MIN_DB <= v <= FADER_MAX_DB,
-        "encoder": is_wheel_target,
-    }
-    if not isinstance(st.get("control_room"), dict):
-        st["control_room"] = {}
-    cr = st["control_room"]
+    def gain_ok(v):
+        return is_num(v) and FADER_MIN_DB <= v <= FADER_MAX_DB
+
+    def encoder_ok(v):
+        if v in ENCODER_TARGETS:
+            return True
+        if not is_wheel_target(v):
+            return False
+        kind, c = parse_key(v)
+        if kind == "out":
+            return pair_ok(c)
+        if kind == "in":
+            return in_ok(c)
+        return True
+
+    default_phones = phones if pair_ok(phones) else (n_pairs - 1 if n_pairs > 0 else NO_PAIR)
+    base = default_control_room(default_phones)
+    if not pair_ok(base["main"]):
+        base["main"] = min(valid_pairs) if valid_pairs else (0 if n_pairs > 0 else NO_PAIR)
+    if default_phones == NO_PAIR or default_phones == base["main"]:
+        base["phones"] = []
+
+    if not isinstance(cr, dict):
+        return base
+
+    ver = cr.get("version", 1)
+    if cr and type(ver) is int and ver < 2:
+        if not cr.get("speaker_b"):
+            cr["main_b"] = NO_PAIR
+        cr["version"] = CR_VERSION
+
     one = cr.get("phones")
-    if pair(one):
+    if pair_ok(one):
         # Up to version 2 there was one Phones pair, and Talkback went to talkback_dests
         # alone. Nothing on screen could change that list: it held the device's own phones
         # pair, also after another pair was chosen as Phones. Neither is a further output.
         cr["phones"] = [one]
-        if pairs(cr.get("talkback_dests")):
+        if pairs_ok(cr.get("talkback_dests")):
             cr["talkback_dests"] = [p for p in cr["talkback_dests"] if p not in (one, phones)]
-    for k, default in default_control_room(phones).items():
-        if k in cr and not valid.get(k, lambda v: isinstance(v, type(default)))(cr[k]):
-            cr[k] = default
-    control_room(st, phones).update(talkback=False, version=CR_VERSION)
+
+    valid = {
+        "main": lambda v: (type(v) is int and v == NO_PAIR) or pair_ok(v),
+        "main_b": lambda v: (type(v) is int and v == NO_PAIR) or pair_ok(v),
+        "phones": lambda v: pairs_ok(v) and len(v) <= MAX_PHONES,
+        "talkback_src": lambda v: (type(v) is int and v == NO_PAIR) or in_ok(v),
+        "ext_src": ext_ok,
+        "talkback_dests": pairs_ok,
+        "dim_db": cut,
+        "talkback_dim_db": cut,
+        "talkback_gain": gain_ok,
+        "recall_db": gain_ok,
+        "encoder": encoder_ok,
+    }
+    for k, default in base.items():
+        if k not in cr or not valid.get(k, lambda v, d=default: isinstance(v, type(d)))(cr[k]):
+            cr[k] = list(default) if isinstance(default, list) else default
+
+    # Reject overlaps between main, main_b and phones.
+    main = cr["main"]
+    if main != NO_PAIR and cr["main_b"] == main:
+        cr["main_b"] = NO_PAIR
+        cr["speaker_b"] = False
+    if cr["main_b"] == NO_PAIR or main == NO_PAIR:
+        cr["speaker_b"] = False
+    reserved = {p for p in (main, cr["main_b"]) if p != NO_PAIR}
+    dedup_phones = []
+    for p in cr["phones"]:
+        if p not in reserved and p not in dedup_phones:
+            dedup_phones.append(p)
+    cr["phones"] = dedup_phones[:MAX_PHONES]
+
+    dedup_dests = []
+    for p in cr["talkback_dests"]:
+        if p not in dedup_dests:
+            dedup_dests.append(p)
+    cr["talkback_dests"] = dedup_dests
+
+    cr["version"] = CR_VERSION
+    return cr
+
+
+upgrade_settings = sanitize
+
+
+def load(st, phones, dev=None, max_in=None, max_pairs=None):
+    """The control room of a state just read from disk: completed and sanitized against types,
+    ranges, overlaps and optional device channel limits, with Talkback off (Talkback never
+    survives a restart)."""
+    if not isinstance(st.get("control_room"), dict):
+        st["control_room"] = {}
+    cr = sanitize(st["control_room"], phones=phones, dev=dev, max_in=max_in, max_pairs=max_pairs)
+    cr["talkback"] = False
+    st["control_room"] = cr
     return cr
 
 
@@ -186,6 +290,15 @@ def step_volume(st, clicks):
     return key, get_strip_db(st, key)
 
 
+def talkback_linear_gain(cr):
+    """Linear per-side gain for the mono talkback mic fed to both L and R of a stereo output.
+    Applies constant-power pan compensation (-3.01 dB per side at 0.0 dB talkback_gain)."""
+    gain_db = cr.get("talkback_gain", 0.0)
+    if not is_num(gain_db) or gain_db < FADER_MIN_DB:
+        return 0.0
+    return db2lin(min(FADER_MAX_DB, gain_db)) * TALKBACK_PAN_LAW
+
+
 def apply(st, gains, out_gains, talkback=True, cue=None):
     """Fold the control room switches into gains[out * N_SRC + src] and out_gains, in place.
 
@@ -240,12 +353,71 @@ def apply(st, gains, out_gains, talkback=True, cue=None):
         out_gains[2 * active] *= f
         out_gains[2 * active + 1] *= f
 
-    if talkback and cr["talkback"]:
+    if talkback and cr["talkback"] and cr["talkback_src"] >= 0:
         f = db2lin(cr["talkback_dim_db"])
         src = min(cr["talkback_src"], N_IN - 1)
-        for p in {*cr["phones"], *cr["talkback_dests"]}:
+        tb_gain = talkback_linear_gain(cr)
+        dests = set()
+        for p in (*cr["phones"], *cr["talkback_dests"]):
+            dests.add(active if (has_main and p == main) else p)
+        for p in dests:
             for o in (2 * p, 2 * p + 1):
                 for i in row(o):
                     gains[i] *= f
-                gains[o * N_SRC + src] = 1.0
+                gains[o * N_SRC + src] = tb_gain
     return gains, out_gains
+
+
+def _atten_fx(db, delta_db):
+    if db is None or db <= FX_MIN_DB:
+        return None
+    v = min(0.0, db + delta_db)
+    return None if v <= FX_MIN_DB else round(v, 2)
+
+
+def fx_return_gains(st, fx_ret, cue=None, talkback=True):
+    """Effective per-output FX return levels (dB or None) after Cue, External In, output mutes,
+    Speaker B routing and Talkback Dim. Does not mutate st or fx_ret."""
+    n_out = len(fx_ret)
+    n_pairs = n_out // 2
+    eff = [None if (v is None or not is_num(v) or v <= FX_MIN_DB) else min(0.0, float(v))
+           for v in fx_ret]
+    raw_cr = st.get("control_room") if isinstance(st, dict) else None
+    cr = {**default_control_room(), **raw_cr} if isinstance(raw_cr, dict) else default_control_room()
+    main = cr["main"]
+    has_main = 0 <= main < n_pairs
+    ml, mr = 2 * main, 2 * main + 1
+
+    if has_main and cue is not None and 0 <= cue < n_pairs and cue != main:
+        eff[ml], eff[mr] = eff[2 * cue], eff[2 * cue + 1]
+
+    if has_main and cr["ext_in"]:
+        eff[ml] = eff[mr] = None
+
+    outs = st.get("out") if isinstance(st, dict) else None
+    if isinstance(outs, list):
+        for p in range(min(n_pairs, len(outs))):
+            if isinstance(outs[p], dict) and outs[p].get("mute"):
+                eff[2 * p] = eff[2 * p + 1] = None
+
+    active = main
+    main_b = cr["main_b"]
+    if has_main and 0 <= main_b < n_pairs and main_b != main:
+        if cr["speaker_b"]:
+            eff[2 * main_b], eff[2 * main_b + 1] = eff[ml], eff[mr]
+            eff[ml] = eff[mr] = None
+            active = main_b
+        else:
+            eff[2 * main_b] = eff[2 * main_b + 1] = None
+
+    if talkback and cr["talkback"] and cr.get("talkback_src", 0) >= 0:
+        dim_db = cr["talkback_dim_db"]
+        dests = set()
+        for p in (*cr["phones"], *cr["talkback_dests"]):
+            dests.add(active if (has_main and p == main) else p)
+        for p in dests:
+            if 0 <= p < n_pairs:
+                eff[2 * p] = _atten_fx(eff[2 * p], dim_db)
+                eff[2 * p + 1] = _atten_fx(eff[2 * p + 1], dim_db)
+
+    return eff

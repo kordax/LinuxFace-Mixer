@@ -20,9 +20,42 @@ from unittest import mock
 from openface_mixer.devices import DIGIFACE_USB_PIDS, RME_USB_VENDOR, usb_devices
 
 REPO = Path(__file__).resolve().parent.parent
+SYSROOT_PKGCONFIG = REPO / "artifacts/build-sysroot/pkgconfig"
 NOBODY = "4000000000"
 DIGIFACE = "openface-mixer-engine.service"
 FF802 = "openface-mixer-engine@ff802.service"
+
+
+def _with_sysroot_pkg_config(base_env):
+    """Add the repo's local build sysroot to PKG_CONFIG_PATH when system headers are absent."""
+    env = dict(base_env)
+    if not SYSROOT_PKGCONFIG.is_dir():
+        return env
+    has_sys = subprocess.run(
+        ["pkg-config", "--exists", "libpipewire-0.3", "libusb-1.0"],
+        env=env, capture_output=True,
+    ).returncode == 0
+    if not has_sys:
+        existing = env.get("PKG_CONFIG_PATH", "")
+        env["PKG_CONFIG_PATH"] = f"{SYSROOT_PKGCONFIG}:{existing}" if existing else str(SYSROOT_PKGCONFIG)
+    return env
+
+
+def _has_png_renderer():
+    py = REPO / ".venv/bin/python3"
+    if not py.is_file():
+        py = Path("python3")
+    return subprocess.run(
+        [str(py), "-c", "from PySide6.QtSvg import QSvgRenderer"],
+        capture_output=True,
+    ).returncode == 0
+
+
+def _linuxface_mixer_pngs(prefix):
+    if not _has_png_renderer():
+        return []
+    return [f"{prefix}/share/icons/hicolor/{size}x{size}/apps/linuxface-mixer.png"
+            for size in (128, 256, 48)]
 SYSTEMCTL = r"""#!/bin/bash
 echo "systemctl $*" >> "$STUB/log"
 for unit; do :; done                    # the last argument
@@ -51,7 +84,8 @@ def digiface_connected():
 class ScriptTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if subprocess.run(["make", "engine"], cwd=REPO, capture_output=True).returncode:
+        env = _with_sysroot_pkg_config(os.environ)
+        if subprocess.run(["make", "engine"], cwd=REPO, env=env, capture_output=True).returncode:
             raise unittest.SkipTest("the engine does not build here")
 
     def setUp(self):
@@ -73,9 +107,12 @@ class ScriptTest(unittest.TestCase):
         """Run a script; returns its output and the stand-ins' calls since the last run."""
         log = self.stub / "log"
         log.write_text("")
-        env = {"HOME": str(self.home), "STUB": str(self.stub),
-               "PATH": f"{self.stub}:{os.environ['PATH']}", **env}
-        r = subprocess.run(["bash", str(REPO / "scripts" / name)], env=env, text=True,
+        base_env = {"HOME": str(self.home), "STUB": str(self.stub),
+                    "PATH": f"{self.stub}:{os.environ['PATH']}"}
+        if "PKG_CONFIG_PATH" in os.environ and "PKG_CONFIG_PATH" not in env:
+            base_env["PKG_CONFIG_PATH"] = os.environ["PKG_CONFIG_PATH"]
+        run_env = _with_sysroot_pkg_config({**base_env, **env})
+        r = subprocess.run(["bash", str(REPO / "scripts" / name)], env=run_env, text=True,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.assertEqual(r.returncode, 0, r.stdout)
         return r.stdout, log.read_text().splitlines()
@@ -89,27 +126,37 @@ class InstallTest(ScriptTest):
     def test_staged_install_for_a_package(self):
         pkg = self.tmp / "pkg"
         _, calls = self.run_script("install.sh", DESTDIR=str(pkg), PREFIX="/usr")
-        self.assertEqual(self.files(pkg), [
+        self.assertEqual(self.files(pkg), sorted([
+            "usr/bin/linuxface-mixer", "usr/bin/linuxface-mixer-engine",
+            "usr/bin/linuxmix", "usr/bin/linuxmix-engine",
             "usr/bin/openface-mixer", "usr/bin/openface-mixer-engine",
             "usr/lib/systemd/user/openface-mixer-engine.service",
             "usr/lib/systemd/user/openface-mixer-engine@.service",
             "usr/lib/udev/rules.d/70-rme-digiface.rules",
             "usr/lib/udev/rules.d/70-rme-fireface.rules",
-            "usr/share/applications/openface-mixer.desktop",
+            "usr/share/applications/linuxface-mixer.desktop",
+            "usr/share/icons/hicolor/scalable/apps/linuxface-mixer.svg",
             "usr/share/icons/hicolor/scalable/apps/openface-mixer.svg",
-            "usr/share/openface-mixer/install-source"])
+            "usr/share/openface-mixer/install-source",
+        ] + _linuxface_mixer_pngs("usr")))
         usr = pkg / "usr"
+        self.assertTrue((usr / "bin/linuxmix").is_symlink())
+        self.assertEqual(os.readlink(usr / "bin/linuxmix"), "linuxface-mixer")
+        self.assertTrue((usr / "bin/openface-mixer").is_symlink())
+        self.assertEqual(os.readlink(usr / "bin/openface-mixer"), "linuxface-mixer")
+        self.assertTrue((usr / "bin/linuxface-mixer-engine").is_symlink())
+        self.assertEqual(os.readlink(usr / "bin/linuxface-mixer-engine"), "openface-mixer-engine")
         self.assertTrue((usr / "share/openface-mixer/openface_mixer/app.py").is_file())
         self.assertFalse(list(usr.rglob("__pycache__")))
         self.assertEqual((usr / "share/openface-mixer/install-source").read_text(), "package\n")
-        self.assertIn('\nExec="/usr/bin/openface-mixer"\n',
-                      (usr / "share/applications/openface-mixer.desktop").read_text())
+        self.assertIn('\nExec="/usr/bin/linuxface-mixer"\n',
+                      (usr / "share/applications/linuxface-mixer.desktop").read_text())
         self.assertIn('\nExecStart="/usr/bin/openface-mixer-engine"\n',
                       (usr / "lib/systemd/user/openface-mixer-engine.service").read_text())
         self.assertIn('\nExecStart="/usr/bin/openface-mixer-engine" --device %i\n',
                       (usr / "lib/systemd/user/openface-mixer-engine@.service").read_text())
         self.assertIn('PYTHONPATH="/usr/share/openface-mixer$',
-                      (usr / "bin/openface-mixer").read_text())
+                      (usr / "bin/linuxface-mixer").read_text())
         # only files are staged: no services, no root, nothing in the builder's home
         self.assertEqual(calls, [])
         self.assertFalse(self.home.exists())
@@ -121,21 +168,33 @@ class InstallTest(ScriptTest):
         # the checkout it came from is recorded for the update button; a tarball has none
         checkout = (["my apps/share/openface-mixer/install-source"]
                     if (REPO / ".git").exists() else [])
-        self.assertEqual(self.files(self.home), [
+        pngs = _linuxface_mixer_pngs("my apps")
+        mimeinfo = (["my apps/share/applications/mimeinfo.cache"]
+                    if shutil.which("update-desktop-database") else [])
+        self.assertEqual(self.files(self.home), sorted([
             ".config/systemd/user/openface-mixer-engine.service",
             ".config/systemd/user/openface-mixer-engine@.service",
+            "my apps/bin/linuxface-mixer", "my apps/bin/linuxface-mixer-engine",
+            "my apps/bin/linuxmix", "my apps/bin/linuxmix-engine",
             "my apps/bin/openface-mixer", "my apps/bin/openface-mixer-engine",
-            "my apps/share/applications/openface-mixer.desktop",
-            "my apps/share/icons/hicolor/scalable/apps/openface-mixer.svg"] + checkout)
-        self.assertIn(f'\nExec="{prefix}/bin/openface-mixer"\n',
-                      (prefix / "share/applications/openface-mixer.desktop").read_text())
+            "my apps/share/applications/linuxface-mixer.desktop",
+            "my apps/share/icons/hicolor/scalable/apps/linuxface-mixer.svg",
+            "my apps/share/icons/hicolor/scalable/apps/openface-mixer.svg",
+        ] + pngs + mimeinfo + checkout))
+        self.assertTrue((prefix / "bin/linuxmix").is_symlink())
+        self.assertEqual(os.readlink(prefix / "bin/linuxmix"), "linuxface-mixer")
+        self.assertTrue((prefix / "bin/openface-mixer").is_symlink())
+        self.assertEqual(os.readlink(prefix / "bin/openface-mixer"), "linuxface-mixer")
+        self.assertTrue((prefix / "bin/linuxface-mixer-engine").is_symlink())
+        self.assertEqual(os.readlink(prefix / "bin/linuxface-mixer-engine"), "openface-mixer-engine")
+        self.assertIn(f'\nExec="{prefix}/bin/linuxface-mixer"\n',
+                      (prefix / "share/applications/linuxface-mixer.desktop").read_text())
         self.assertIn(f'\nExecStart="{prefix}/bin/openface-mixer-engine" --device %i\n',
                       (units / "openface-mixer-engine@.service").read_text())
         if checkout:
             source = (prefix / "share/openface-mixer/install-source").read_text().splitlines()
             self.assertEqual(source[0], str(REPO))
-        # engines are stopped by the 15 characters the kernel keeps of their name
-        self.assertIn(f"pkill -u {NOBODY} -x openface-mixer-", calls)
+        # install.sh stops user engines via /proc inspection instead of pkill
         self.assertFalse([c for c in calls if " enable " in c or " restart " in c])
         self.assertIn(f"systemctl --user disable --now {DIGIFACE}", calls)
 
@@ -155,11 +214,15 @@ class InstallTest(ScriptTest):
         segments = glob.glob("/dev/shm/openface-mixer*")
         out, calls = self.run_script("uninstall.sh", PREFIX=str(prefix))
         self.assertEqual(glob.glob("/dev/shm/openface-mixer*"), segments)
-        self.assertEqual(self.files(self.home), [".config/autostart/another-app.desktop",
-                                                 ".config/openface-mixer/state.json"])
+        # uninstall.sh removes linuxface-mixer, linuxmix and openface-mixer files while keeping saved mixes
+        self.assertEqual(self.files(self.home), sorted([
+            ".config/autostart/another-app.desktop",
+            ".config/openface-mixer/state.json",
+        ] + mimeinfo))
         for unit in (DIGIFACE, FF802):
             self.assertIn(f"systemctl --user disable --now {unit}", calls)
-        self.assertIn(f"pkill -u {NOBODY} -x openface-mixer-", calls)
+        # uninstall.sh stops user engines via /proc inspection instead of pkill
+        self.assertIn("systemctl --user daemon-reload", calls)
         self.assertFalse([c for c in calls if c.startswith("sudo")])
         self.assertEqual("sudo rm" in out, bool(rules))      # they are root's: it says how
 
@@ -294,11 +357,12 @@ class OneLineInstallTest(ScriptTest):
         (self.stub / "id").write_text("#!/bin/sh\necho 1000\n")    # not root
 
     def test_clones_installs_then_updates_the_same_checkout(self):
-        src = self.home / ".local/src/Openface-Mixer"
+        src = self.home / ".local/src/LinuxFace-Mixer"
         source = self.home / ".local/share/openface-mixer/install-source"
         out, _ = self.run_script("get.sh", OPENFACE_REPO=str(REPO))
-        self.assertIn(f"Downloading Openface Mixer to {src}", out)
+        self.assertIn(f"Downloading LinuxFace Mixer to {src}", out)
         self.assertEqual(source.read_text().splitlines()[0], str(src))
+        # openface-mixer exists as the binary on older commits and as a symlink to linuxface-mixer after rebrand
         self.assertTrue((self.home / ".local/bin/openface-mixer").is_file())
         # run again (from anywhere): the checkout the install came from is updated, not a new one
         out, _ = self.run_script("get.sh", OPENFACE_REPO=str(REPO))
@@ -315,7 +379,7 @@ class OneLineInstallTest(ScriptTest):
                                 "OPENFACE_DIR": str(other), "OPENFACE_REPO": str(REPO)},
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("is not an Openface Mixer checkout", r.stdout)
+        self.assertIn("is not a LinuxFace Mixer checkout", r.stdout)
         self.assertEqual(os.listdir(other), ["notes.txt"])
 
 

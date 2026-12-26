@@ -16,8 +16,8 @@ from PySide6.QtWidgets import (
     QListWidgetItem, QPushButton, QVBoxLayout,
 )
 
-from . import arc
-from .theme import ACCENT, BG, HAIR, HAIR_STRONG, MUTED, SOFT, px
+from . import arc, theme
+from .theme import px
 
 # the three big keys (Talkback, Speaker B, Dim) under the four columns: (column, span)
 BIG_KEYS = ((0, 1), (1, 2), (3, 1))
@@ -34,29 +34,7 @@ class ArcKeysDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("ARC USB keys")
         self.setObjectName("arcKeys")
-        a, p = ACCENT.name(), px
-        self.setStyleSheet(f"""
-            QDialog#arcKeys {{ background:{BG.name()}; }}
-            QFrame#arcUnit {{ background:rgba(4,12,18,0.62); border:1px solid {HAIR_STRONG};
-                             border-radius:{p(14)}px; }}
-            QLabel#arcWheel {{ border:2px solid {HAIR_STRONG}; border-radius:{p(32)}px;
-                              color:{MUTED}; font-size:{p(9)}px; }}
-            QLabel#arcWheelName {{ color:white; font-size:{p(13)}px; font-weight:600; }}
-            QLabel#arcHead {{ color:white; font-size:{p(14)}px; font-weight:600; }}
-            QLabel#arcSmall {{ color:{MUTED}; font-size:{p(10)}px; }}
-            QPushButton#arcKey {{ border:1px solid {HAIR_STRONG}; border-radius:{p(8)}px;
-                                 padding:{p(4)}px; color:{SOFT.name()}; font-size:{p(11)}px;
-                                 background:rgba(255,255,255,0.03); }}
-            QPushButton#arcKey:hover {{ border-color:rgba(42,212,255,0.5); color:white; }}
-            QPushButton#arcKey:checked {{ border:2px solid {a}; color:white; font-weight:600;
-                                         background:rgba(42,212,255,0.12); }}
-            QListWidget {{ background:rgba(4,12,18,0.62); border:1px solid {HAIR};
-                          border-radius:{p(8)}px; padding:{p(4)}px; outline:0;
-                          font-size:{p(12)}px; color:{SOFT.name()}; }}
-            QListWidget::item {{ padding:{p(5)}px {p(8)}px; border-radius:{p(5)}px; }}
-            QListWidget::item:hover {{ background:rgba(42,212,255,0.08); color:white; }}
-            QListWidget::item:selected {{ background:rgba(42,212,255,0.20); color:white; }}
-        """)
+        self.refresh_theme()
         self.keys = list(keys)
         self.key = 0                    # the key being edited
         self.faders = []                # [(row title, [(fader key, name)])], see set_faders
@@ -157,6 +135,34 @@ class ArcKeysDialog(QDialog):
         lay.addLayout(body, 1)
         lay.addLayout(buttons)
         self.set_keys(self.keys)
+
+    def refresh_theme(self):
+        """Reapply the active theme stylesheet."""
+        spec = theme.current()
+        a, p = spec.accent, px
+        card_bg = theme.hex_rgba(spec.bg_elev, 0.62)
+        self.setStyleSheet(f"""
+            QDialog#arcKeys {{ background:{spec.bg}; }}
+            QFrame#arcUnit {{ background:{card_bg}; border:1px solid {spec.hair_strong};
+                             border-radius:{p(14)}px; }}
+            QLabel#arcWheel {{ border:2px solid {spec.hair_strong}; border-radius:{p(32)}px;
+                              color:{spec.muted}; font-size:{p(9)}px; }}
+            QLabel#arcWheelName {{ color:{spec.text}; font-size:{p(13)}px; font-weight:600; }}
+            QLabel#arcHead {{ color:{spec.text}; font-size:{p(14)}px; font-weight:600; }}
+            QLabel#arcSmall {{ color:{spec.muted}; font-size:{p(10)}px; }}
+            QPushButton#arcKey {{ border:1px solid {spec.hair_strong}; border-radius:{p(8)}px;
+                                 padding:{p(4)}px; color:{spec.soft}; font-size:{p(11)}px;
+                                 background:{theme.hex_rgba(spec.text, 0.03)}; }}
+            QPushButton#arcKey:hover {{ border-color:{theme.accent_rgba(0.5)}; color:{spec.text}; }}
+            QPushButton#arcKey:checked {{ border:2px solid {a}; color:{spec.text}; font-weight:600;
+                                         background:{theme.accent_rgba(0.12)}; }}
+            QListWidget {{ background:{card_bg}; border:1px solid {spec.hair};
+                          border-radius:{p(8)}px; padding:{p(4)}px; outline:0;
+                          font-size:{p(12)}px; color:{spec.soft}; }}
+            QListWidget::item {{ padding:{p(5)}px {p(8)}px; border-radius:{p(5)}px; }}
+            QListWidget::item:hover {{ background:{theme.accent_rgba(0.08)}; color:{spec.text}; }}
+            QListWidget::item:selected {{ background:{theme.accent_rgba(0.20)}; color:{spec.text}; }}
+        """)
 
     # ------------------------------------------------------------------ from the owner
     def set_faders(self, faders):

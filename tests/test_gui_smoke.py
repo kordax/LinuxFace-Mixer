@@ -59,15 +59,25 @@ def exercise(app, w, check):
     pump(app)
     check(not w.settings_window.isVisible(), "the settings window did not close")
     # a hidden window stops polling for itself and starts again when it is shown
-    polls = (w._meter_timer, w._hw_timer, w._profile_timer)
+    want_hw = dev.key == "digiface" or dev.family == "hdspe"
+    want_profile = dev.bus == "USB"
+    polls = [w._meter_timer]
+    if want_hw:
+        polls.append(w._hw_timer)
+    if want_profile:
+        polls.append(w._profile_timer)
+    unused = [t for t in (w._hw_timer, w._profile_timer) if t not in polls]
     check(all(t.isActive() for t in polls), "a poll does not run while the window is shown")
+    check(not any(t.isActive() for t in unused), "an unused device poll ran while shown")
     w.hide()
     pump(app)
-    check(not any(t.isActive() for t in polls) and w._engine_timer.isActive(),
+    check(not any(t.isActive() for t in (w._meter_timer, w._hw_timer, w._profile_timer))
+          and w._engine_timer.isActive(),
           "the polls of a hidden window")
     w.show()
     pump(app)
     check(all(t.isActive() for t in polls), "a poll did not start again when shown")
+    check(not any(t.isActive() for t in unused), "an unused device poll started when shown")
     check(not hasattr(w, "desktop_strip") and hasattr(w.settings, "desktop_audio_add"),
           "the desktop audio output selector is missing")
     # what the other timers do, and every engine state the Status section explains

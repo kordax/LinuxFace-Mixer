@@ -5,12 +5,14 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from array import array
 from pathlib import Path
 from unittest import mock
 
-from openface_mixer import config, control_room, model as m, sinks
+from openface_mixer import config, control_room, hardware, model as m, sinks
 from openface_mixer.devices import DEVICES
 
 
@@ -53,6 +55,21 @@ class MatrixFileTest(unittest.TestCase):
         self.assertEqual(config.matrix_file_bytes(m.default_state()),
                          struct.pack("<I", config.MATRIX_MAGIC) + gains.tobytes() +
                          array("f", [1.0] * m.N_OUT).tobytes())
+
+    def test_ucx2_preserves_stereo_width_in_matrix_bin(self):
+        dev = DEVICES["ucx2"]
+        st = m.default_state(3)
+        dev.upgrade_settings(st)
+        st["stereo"]["in"][0] = True
+        st["stereo"]["play"][0] = True
+        st["sends"]["in"][0][0] = [0.0, 0.0]
+        st["input_width"][0] = 0.0
+        st["play_width"][0] = 0.0
+        data = config.matrix_file_bytes(st, dev)
+        in0_to_out1, = struct.unpack_from("<f", data, 4 + m.N_SRC * 4)
+        play0_to_out1, = struct.unpack_from("<f", data, 4 + (m.N_SRC + m.N_IN) * 4)
+        self.assertAlmostEqual(in0_to_out1, 0.5, places=5)
+        self.assertAlmostEqual(play0_to_out1, 0.5, places=5)
 
 
 def saved(st):
@@ -112,21 +129,103 @@ class StateFileTest(unittest.TestCase):
 
     def test_data_is_synced_before_it_replaces_the_file(self):
         self.path.write_text("old")
-        tmp = Path(f"{self.path}.{os.getpid()}.tmp")
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         seen = []
 
         def fsync(fd, real=os.fsync):
-            seen.append((self.path.read_text(), tmp.read_text()))
+            if tmp.exists():
+                seen.append(("file", self.path.read_text(), tmp.read_text()))
+            else:
+                seen.append(("dir", self.path.read_text(), None))
             real(fd)
 
         with mock.patch.object(config.os, "fsync", fsync):
             config.atomic_write(self.path, "new")
-        self.assertEqual(seen, [("old", "new")])
+        self.assertEqual(seen, [("file", "old", "new"), ("dir", "new", None)])
         self.assertEqual(self.path.read_text(), "new")
         self.assertFalse(tmp.exists())
         self.assertFalse(self.bak.exists())
         config.atomic_write(self.path, b"bytes")
         self.assertEqual(self.path.read_bytes(), b"bytes")
+
+    def test_atomic_write_backup_has_zero_missing_target_window(self):
+        self.path.write_text("first")
+        target_missing = []
+
+        real_replace = Path.replace
+
+        def checked_replace(path_self, target):
+            target_missing.append(not self.path.exists())
+            return real_replace(path_self, target)
+
+        with mock.patch.object(Path, "replace", checked_replace):
+            config.atomic_write(self.path, "second", keep_backup=True)
+        self.assertEqual(target_missing, [False, False])
+        self.assertEqual(self.path.read_text(), "second")
+        self.assertEqual(self.bak.read_text(), "first")
+        # Backup must be an independent file, not a hardlink
+        self.path.write_text("corrupted-in-place")
+        self.assertEqual(self.bak.read_text(), "first")
+
+    def test_save_capture_levels_recovers_from_invalid_utf8(self):
+        st, _ = config.load_state()
+        levels_path = config.device_dir() / "capture-levels.conf"
+        levels_path.parent.mkdir(parents=True, exist_ok=True)
+        levels_path.write_bytes(b"\xff\xfe\x00bad-utf8")
+        config.save_capture_levels(st)
+        self.assertIsInstance(levels_path.read_text(), str)
+
+    def test_default_config_dir_preserves_legacy_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Fresh install uses preferred app_id
+            self.assertEqual(config.default_config_dir(root, app_id="linuxface-mixer"),
+                             root / "linuxface-mixer")
+            # Existing openface-mixer without linuxface-mixer stays on openface-mixer
+            (root / "openface-mixer").mkdir()
+            self.assertEqual(config.default_config_dir(root, app_id="linuxface-mixer"),
+                             root / "openface-mixer")
+            # Once linuxface-mixer exists, prefer linuxface-mixer
+            (root / "linuxface-mixer").mkdir()
+            self.assertEqual(config.default_config_dir(root, app_id="linuxface-mixer"),
+                             root / "linuxface-mixer")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Existing linuxmix without linuxface-mixer stays on linuxmix
+            (root / "linuxmix").mkdir()
+            self.assertEqual(config.default_config_dir(root, app_id="linuxface-mixer"),
+                             root / "linuxmix")
+            # Once linuxface-mixer exists, prefer linuxface-mixer
+            (root / "linuxface-mixer").mkdir()
+            self.assertEqual(config.default_config_dir(root, app_id="linuxface-mixer"),
+                             root / "linuxface-mixer")
+
+    def test_async_state_saver_coalesces_and_flushes(self):
+        calls = []
+        gate = threading.Event()
+
+        def fake_save(st, dev):
+            calls.append((dev.key, st["selected"]))
+            gate.wait(2)
+
+        saver = config.AsyncStateSaver(saver=fake_save)
+        self.addCleanup(saver.close)
+        st = good_state()
+        st["selected"] = 1
+        saver.schedule(st)
+        # Wait until first save enters fake_save
+        end = time.monotonic() + 2
+        while not calls and time.monotonic() < end:
+            time.sleep(0.005)
+        self.assertEqual(calls, [("digiface", 1)])
+        # Rapid subsequent saves coalesce to only the latest snapshot
+        for sel in (2, 3, 4):
+            st["selected"] = sel
+            saver.schedule(st)
+        gate.set()
+        self.assertTrue(saver.flush(timeout=2))
+        self.assertEqual(calls, [("digiface", 1), ("digiface", 4)])
 
     def test_two_windows_can_save_at_once(self):
         # two mixers started at login for two interfaces both write the device file at once
@@ -465,6 +564,85 @@ class UiScaleTest(unittest.TestCase):
                         '{"over_samples": 2.5, "peak_hold": [1]}'):
             config.UI_FILE.write_text(damaged)
             self.assertEqual(config.load_meter_prefs(), default, damaged)
+
+
+    def test_save_ui_flock_prevents_lost_updates_across_processes(self):
+        code = (
+            "import sys; from pathlib import Path; from openface_mixer import config\n"
+            "config.UI_FILE = Path(sys.argv[1])\n"
+            "key = sys.argv[2]\n"
+            "for i in range(40): config.save_ui(**{key: i})\n"
+        )
+        repo = Path(__file__).resolve().parent.parent
+        procs = [
+            subprocess.Popen([sys.executable, "-c", code, str(config.UI_FILE), f"k{n}"],
+                             cwd=repo, stderr=subprocess.PIPE, text=True)
+            for n in range(3)
+        ]
+        for p in procs:
+            err = p.communicate(timeout=30)[1]
+            self.assertEqual((p.returncode, err), (0, ""))
+        data = config.load_ui()
+        self.assertEqual(data, {"k0": 39, "k1": 39, "k2": 39})
+
+
+class HardwareProfileAndAsyncRunnerTest(unittest.TestCase):
+    def test_pw_card_profile_uses_lc_all_c_and_supports_ucx2_and_digiface(self):
+        cards_out = """\
+Card #42
+\tName: alsa_card.usb-RME_Digiface_USB_24255255-00
+\tProperties:
+\t\talsa.card_name = "Digiface USB"
+\tActive Profile: output:analog-stereo
+
+Card #43
+\tName: alsa_card.usb-RME_Fireface_UCX_II_23456789-00
+\tProperties:
+\t\talsa.card_name = "Fireface UCX II"
+\tActive Profile: pro-audio
+"""
+        srcs_out = (
+            "10\talsa_input.usb-RME_Fireface_UCX_II_23456789-00.pro-input-0\tPipeWire\n"
+        )
+        envs = []
+
+        def fake_run(cmd, **_kw):
+            envs.append(_kw.get("env", {}).get("LC_ALL"))
+            out = cards_out if "cards" in cmd else srcs_out
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        with mock.patch.object(hardware.subprocess, "run", fake_run):
+            self.assertEqual(
+                hardware.pw_digiface_card(),
+                ("alsa_card.usb-RME_Digiface_USB_24255255-00", "output:analog-stereo", False),
+            )
+            self.assertEqual(
+                hardware.pw_card_profile("Fireface UCX II"),
+                ("alsa_card.usb-RME_Fireface_UCX_II_23456789-00", "pro-audio", True),
+            )
+        self.assertTrue(envs and all(v == "C" for v in envs))
+
+    def test_async_runner_runs_non_blocking_and_coalesces_by_key(self):
+        runner = hardware.AsyncRunner(maxsize=4)
+        self.addCleanup(runner.close)
+        gate = threading.Event()
+        seen = []
+        done = threading.Event()
+
+        def slow(val):
+            gate.wait(2)
+            return val
+
+        runner.submit(slow, "first", callback=lambda res, err: seen.append((res, err)))
+        time.sleep(0.02)
+        self.assertTrue(runner.submit(lambda x: x, "drop", key="poll",
+                                      callback=lambda res, err: seen.append((res, err))))
+        self.assertTrue(runner.submit(lambda x: x, "keep", key="poll",
+                                      callback=lambda res, err: (seen.append((res, err)), done.set())))
+        gate.set()
+        self.assertTrue(done.wait(2))
+        self.assertTrue(runner.wait(timeout=2))
+        self.assertEqual(seen, [("first", None), ("keep", None)])
 
 
 if __name__ == "__main__":

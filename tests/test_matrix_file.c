@@ -205,6 +205,21 @@ static void test_refused(void)
 	expect(memcmp(&shm, &before, sizeof(shm)) == 0, "a missing file changed the mix");
 }
 
+static void test_shm_v19_layout(void)
+{
+	expect(OFM_SHM_VERSION == 19u, "SHM version must be 19");
+	expect(offsetof(struct ofm_shm, meter_mode) == 60, "meter_mode offset must be 60");
+	expect(offsetof(struct ofm_shm, matrix_seq) == 91700, "matrix_seq offset must be 91700");
+	expect(offsetof(struct ofm_shm, dev_seq) == 91704, "dev_seq offset must be 91704");
+	expect(offsetof(struct ofm_shm, hw_dsp_load) == 91708, "hw_dsp_load offset must be 91708");
+	expect(offsetof(struct ofm_shm, hw_sync_status) == 91712, "hw_sync_status offset must be 91712");
+	expect(offsetof(struct ofm_shm, hw_ev_head) == 91716, "hw_ev_head offset must be 91716");
+	expect(offsetof(struct ofm_shm, hw_ev_tail) == 91720, "hw_ev_tail offset must be 91720");
+	expect(offsetof(struct ofm_shm, hw_events) == 91724, "hw_events offset must be 91724");
+	expect(offsetof(struct ofm_shm, hw_ev_overflow) == 124492, "hw_ev_overflow offset must be 124492");
+	expect(sizeof(struct ofm_shm) == 124496, "ofm_shm size must be 124496");
+}
+
 int main(void)
 {
 	int fd = mkstemp(path);
@@ -213,8 +228,10 @@ int main(void)
 		return 1;
 	}
 	close(fd);
+	test_shm_v19_layout();
 	test_default();
 	test_known_formats();
+	test_known_formats();   /* repeated load verifies heap scratch cleanup */
 	test_refused();
 	unlink(path);
 	if (!failed)

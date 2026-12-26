@@ -20,12 +20,16 @@ NOT_IN_WORKSPACE = ("solo", "remote", "sinks", "desktop_playback", "desktop_endp
                     "desktop_capture_levels")
 
 
-def load_channel_fx_presets(path):
-    """Read shared EQ and Dynamics presets, rejecting damaged files without overwriting them."""
+def load_channel_fx_presets(path, *, warnings=None, return_warnings=False):
+    """Read shared EQ and Dynamics presets. Rejects structurally damaged files without
+    overwriting them, while skipping individual damaged or unknown-model entries and recording
+    warnings instead of failing the entire preset bank."""
+    warn_list = [] if warnings is None else warnings
     try:
         data = json.loads(Path(path).read_text())
     except FileNotFoundError:
-        return {"eq": {}, "dyn": {}}
+        banks = {"eq": {}, "dyn": {}}
+        return (banks, warn_list) if return_warnings else banks
     except (ValueError, UnicodeError, RecursionError):
         raise ValueError("The channel effects preset file is damaged.") from None
     if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
@@ -35,15 +39,29 @@ def load_channel_fx_presets(path):
         bank = data.get(kind)
         if not isinstance(bank, dict):
             raise ValueError("The channel effects preset file is damaged.")
+        clean = {}
         for name, preset in bank.items():
-            if (not isinstance(name, str) or not name.strip() or not isinstance(preset, dict)
-                    or not isinstance(preset.get("model"), str)
-                    or preset["model"] not in fx.MODELS):
-                raise ValueError("The channel effects preset file is damaged.")
-            model = fx.MODELS[preset["model"]]
-            fx.prepare_channel_preset(kind, preset.get("data"), model, model)
-        banks[kind] = bank
-    return banks
+            if not isinstance(name, str) or not name.strip():
+                warn_list.append(f"Skipped {kind} preset with invalid name.")
+                continue
+            if not isinstance(preset, dict):
+                warn_list.append(f"Skipped damaged {kind} preset {name!r}.")
+                continue
+            model_key = preset.get("model")
+            if not isinstance(model_key, str) or model_key not in fx.MODELS:
+                warn_list.append(
+                    f"Skipped {kind} preset {name!r}: unknown or invalid model {model_key!r}."
+                )
+                continue
+            model = fx.MODELS[model_key]
+            try:
+                fx.prepare_channel_preset(kind, preset.get("data"), model, model)
+            except ValueError as exc:
+                warn_list.append(f"Skipped damaged {kind} preset {name!r}: {exc}")
+                continue
+            clean[name] = preset
+        banks[kind] = clean
+    return (banks, warn_list) if return_warnings else banks
 
 
 def save_channel_fx_presets(path, banks):

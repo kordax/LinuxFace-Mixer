@@ -18,3 +18,18 @@ tests/test_fireface_usb
 tests/test_hdspe
 tests/test_matrix_file
 tests/test_engine_loop
+
+# local workspace artifacts and packaging outputs
+artifacts/
+worktrees/
+build-deb/
+*.deb
+*.buildinfo
+*.changes
+debian/.debhelper/
+debian/files
+debian/linuxface-mixer/
+debian/linuxmix/
+debian/openface-mixer/
+debian/*.substvars
+debian/*.debhelper.log

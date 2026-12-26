@@ -24,6 +24,7 @@ says what the window must do about it.
 """
 import math
 import re
+import socket
 import struct
 
 from . import control_room
@@ -31,6 +32,8 @@ from .model import NEG_INF, any_solo, display_name, strip_channels, strip_key, s
 
 DEFAULT_PORT = 7001        # TotalMix's default "Port incoming"
 DEFAULT_OUT_PORT = 9001    # TotalMix's default "Port outgoing"
+DEFAULT_BIND_HOST = "127.0.0.1"
+MAX_PACKET_MESSAGES = 256
 PORTS = {"port": range(1024, 65536), "out_port": range(1, 65536)}   # what the settings offer
 LEVEL_FLOOR_DB = -90.0
 
@@ -49,17 +52,31 @@ CONTROL_ROOM = {
 N_SLOTS = 8
 
 
+def _valid_bind_host(host):
+    if not isinstance(host, str) or not host:
+        return False
+    try:
+        socket.inet_pton(socket.AF_INET, host)
+        return True
+    except OSError:
+        return False
+
+
 def remote_settings(st):
     """st["remote"], created with defaults: off until the user switches it on. host/out_port is
     where state is sent besides the controllers' own addresses (TotalMix's "IP or Host Name" and
-    "Port outgoing"); an empty host sends only to the controllers."""
+    "Port outgoing"); an empty host sends only to the controllers. bind_host defaults to
+    127.0.0.1 (local only) and can be set to 0.0.0.0 for LAN controllers."""
     r = st.get("remote")
     if not isinstance(r, dict):
         r = st["remote"] = {}
     for k, default in (("enabled", False), ("port", DEFAULT_PORT), ("host", ""),
-                       ("out_port", DEFAULT_OUT_PORT), ("levels", True)):
+                       ("out_port", DEFAULT_OUT_PORT), ("levels", True),
+                       ("bind_host", DEFAULT_BIND_HOST)):
         v = r.get(k)                    # missing, or damaged in the state file
         if type(v) is not type(default) or (k in PORTS and v not in PORTS[k]):
+            r[k] = default
+        elif k == "bind_host" and not _valid_bind_host(v):
             r[k] = default
     return r
 
@@ -112,50 +129,58 @@ def _read_string(data, i):
     return s, end + 1 + (-(end + 1 - i) % 4)
 
 
-def decode(data, depth=0):
-    """All messages in a packet as (address, [args]), unwrapping bundles. Bad input raises
-    ValueError."""
+def _decode_into(data, depth, out, max_messages):
+    if data.startswith(b"#bundle\0"):
+        if depth > 8:
+            raise ValueError("bundles nested too deep")
+        i = 16
+        while i + 4 <= len(data):
+            (size,) = struct.unpack_from(">i", data, i)
+            if size <= 0 or i + 4 + size > len(data):
+                raise ValueError("bad bundle element size")
+            _decode_into(data[i + 4:i + 4 + size], depth + 1, out, max_messages)
+            i += 4 + size
+        return
+    if not data.startswith(b"/"):
+        raise ValueError("not an OSC packet")
+    if len(out) >= max_messages:
+        raise ValueError(f"too many OSC messages in packet (limit {max_messages})")
+    address, i = _read_string(data, 0)
+    args = []
+    if i < len(data):
+        tags, i = _read_string(data, i)
+        for t in tags[1:]:
+            if t == "f":
+                args.append(struct.unpack_from(">f", data, i)[0])
+                i += 4
+            elif t == "i":
+                args.append(struct.unpack_from(">i", data, i)[0])
+                i += 4
+            elif t == "d":
+                args.append(struct.unpack_from(">d", data, i)[0])
+                i += 8
+            elif t == "h":
+                args.append(struct.unpack_from(">q", data, i)[0])
+                i += 8
+            elif t in "sS":
+                s, i = _read_string(data, i)
+                args.append(s)
+            elif t in "TF":
+                args.append(t == "T")
+            elif t in "NI":
+                args.append(None)
+            else:
+                raise ValueError(f"unsupported OSC type tag {t!r}")
+    out.append((address, args))
+
+
+def decode(data, depth=0, max_messages=MAX_PACKET_MESSAGES):
+    """All messages in a packet as (address, [args]), unwrapping bundles. Bad input or packets
+    exceeding max_messages raise ValueError."""
     try:
-        if data.startswith(b"#bundle\0"):
-            if depth > 8:
-                raise ValueError("bundles nested too deep")
-            out, i = [], 16
-            while i + 4 <= len(data):
-                (size,) = struct.unpack_from(">i", data, i)
-                if size <= 0 or i + 4 + size > len(data):
-                    raise ValueError("bad bundle element size")
-                out += decode(data[i + 4:i + 4 + size], depth + 1)
-                i += 4 + size
-            return out
-        if not data.startswith(b"/"):
-            raise ValueError("not an OSC packet")
-        address, i = _read_string(data, 0)
-        args = []
-        if i < len(data):
-            tags, i = _read_string(data, i)
-            for t in tags[1:]:
-                if t == "f":
-                    args.append(struct.unpack_from(">f", data, i)[0])
-                    i += 4
-                elif t == "i":
-                    args.append(struct.unpack_from(">i", data, i)[0])
-                    i += 4
-                elif t == "d":
-                    args.append(struct.unpack_from(">d", data, i)[0])
-                    i += 8
-                elif t == "h":
-                    args.append(struct.unpack_from(">q", data, i)[0])
-                    i += 8
-                elif t in "sS":
-                    s, i = _read_string(data, i)
-                    args.append(s)
-                elif t in "TF":
-                    args.append(t == "T")
-                elif t in "NI":
-                    args.append(None)
-                else:
-                    raise ValueError(f"unsupported OSC type tag {t!r}")
-        return [(address, args)]
+        out = []
+        _decode_into(data, depth, out, max_messages)
+        return out
     except (struct.error, IndexError, UnicodeError) as e:
         raise ValueError(str(e)) from e
 

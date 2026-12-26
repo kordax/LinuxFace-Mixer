@@ -22,7 +22,8 @@ class LayoutTest(unittest.TestCase):
         dev.upgrade_settings(st)
         cfg, commands = dev.device_words(st)
         self.assertEqual(cfg, 0)
-        self.assertIn(0x3E0467CD, commands)
+        self.assertNotIn(0x3E0467CD, commands)
+        self.assertIn(0x30640000, commands)
         self.assertIn("Class Compliant", dev.missing_hint())
 
 
@@ -42,8 +43,9 @@ class SettingsTest(unittest.TestCase):
         commands = ufx3.usb_commands(settings)
         for word in (0x11780001, 0x018901C2, 0x018A0001, 0x009A0001, 0x01BB0001, 0x01EC0001,
                      0x23180001, 0x11A90003, 0x30640006, 0x30660001, 0x30780001,
-                     0x30790001, 0x307A0002, 0x307B0001, 0x3E0467CD):
+                     0x30790001, 0x307A0002, 0x307B0001):
             self.assertIn(word, commands, hex(word))
+        self.assertNotIn(0x3E0467CD, commands)
         self.assertLessEqual(len(commands), config.N_DEV_CMD)
         self.assertEqual(commands.count(0), ufx3.N_IN + ufx3.N_OUT + 21)
 

@@ -64,7 +64,13 @@ uint16_t ff802_encode_gain(float lin)
 {
 	if (!(lin > 0.0f))
 		return 0;
-	long v = lround(lin * 4096.0);
+	if (lin >= 2.0f)
+		return 0xa000;
+	if (lin <= 0.5f) {
+		long v = lround((double)lin * 32768.0);
+		return (uint16_t)(v < 1 ? 1 : v);
+	}
+	long v = lround((double)lin * 4096.0);
 	if (v > 0x2000)
 		v = 0x2000;
 	return (uint16_t)(0x8000 | v);
@@ -74,7 +80,11 @@ int16_t ff802_out_vol(float lin)
 {
 	if (!(lin > 0.0f))
 		return VOL_MIN;
-	long v = lround(200.0 * log10(lin));
+	if (lin >= 4.0f)
+		return VOL_MAX;
+	if (lin <= 1e-4f)
+		return VOL_MIN;
+	long v = lround(200.0 * log10((double)lin));
 	return (int16_t)(v < VOL_MIN ? VOL_MIN : v > VOL_MAX ? VOL_MAX : v);
 }
 
@@ -156,6 +166,13 @@ static int cdev_generation(struct fwdev *f)
 	return 0;
 }
 
+static int64_t clock_ms(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
+
 static int cdev_transact(struct fwdev *f, int tcode, uint64_t offset, void *data, size_t len,
 			 size_t *got)
 {
@@ -170,9 +187,13 @@ static int cdev_transact(struct fwdev *f, int tcode, uint64_t offset, void *data
 	if (ioctl(f->fd, FW_CDEV_IOC_SEND_REQUEST, &req) < 0)
 		return -errno;
 
+	int64_t deadline = clock_ms() + TIMEOUT_MS;
 	for (;;) {
+		int64_t rem = deadline - clock_ms();
+		if (rem <= 0)
+			return -ETIMEDOUT;
 		struct pollfd p = { .fd = f->fd, .events = POLLIN };
-		int r = poll(&p, 1, TIMEOUT_MS);
+		int r = poll(&p, 1, (int)rem);
 		if (r == 0)
 			return -ETIMEDOUT;
 		if (r < 0) {
@@ -183,22 +204,33 @@ static int cdev_transact(struct fwdev *f, int tcode, uint64_t offset, void *data
 		if (p.revents & (POLLHUP | POLLERR))
 			return -ENODEV;
 
-		uint64_t buf[(sizeof(struct fw_cdev_event_response) + 2048) / 8];
+		uint64_t buf[(sizeof(struct fw_cdev_event_response) + 2048 + 7) / 8];
 		ssize_t n = read(f->fd, buf, sizeof(buf));
 		if (n < 0) {
 			if (errno == EINTR || errno == EAGAIN)
 				continue;
 			return -errno;
 		}
+		if ((size_t)n < sizeof(struct fw_cdev_event_common))
+			return -EPROTO;
 		union fw_cdev_event *e = (union fw_cdev_event *)buf;
 		if (e->common.type == FW_CDEV_EVENT_BUS_RESET) {
+			if ((size_t)n < sizeof(e->bus_reset))
+				return -EPROTO;
 			f->generation = e->bus_reset.generation;
 			continue;
 		}
-		if (e->common.type != FW_CDEV_EVENT_RESPONSE || e->response.closure != req.closure)
+		if (e->common.type != FW_CDEV_EVENT_RESPONSE)
+			continue;
+		if ((size_t)n < offsetof(struct fw_cdev_event_response, data))
+			return -EPROTO;
+		if (e->response.closure != req.closure)
 			continue;
 		if (e->response.rcode == RCODE_COMPLETE &&
 		    (tcode == TCODE_READ_QUADLET_REQUEST || tcode == TCODE_READ_BLOCK_REQUEST)) {
+			size_t avail = (size_t)n - offsetof(struct fw_cdev_event_response, data);
+			if (e->response.length > avail)
+				return -EPROTO;
 			*got = e->response.length < len ? e->response.length : len;
 			memcpy(data, e->response.data, *got);
 		}
@@ -224,13 +256,6 @@ void fw_failure_text(int tcode, uint64_t offset, int result, char *buf, size_t l
 			 (unsigned long long)offset, why);
 	if (result > 0 && n > 0 && (size_t)n < len)
 		snprintf(buf + n, len - (size_t)n, " (rcode 0x%x)", (unsigned)result);
-}
-
-static int64_t clock_ms(void)
-{
-	struct timespec t;
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
 }
 
 /* The engine retries a failing device every second and the meters are read 30 times a second:
@@ -313,6 +338,8 @@ static int write_quadlet(struct fwdev *f, uint64_t offset, uint32_t value)
 static int write_block(struct fwdev *f, uint64_t offset, const uint32_t *values, int n)
 {
 	uint8_t b[256];
+	if (n < 0 || n > 64)
+		return -EINVAL;
 	for (int i = 0; i < n; i++)
 		put_le32(b + 4 * i, values[i]);
 	return fw_request(f, TCODE_WRITE_BLOCK_REQUEST, offset, b, 4 * (size_t)n);
@@ -637,7 +664,9 @@ uint32_t former_encode_gain(float lin)
 {
 	if (!(lin > 0.0f))
 		return 0;
-	long v = lround(lin * (double)FORMER_GAIN_ZERO);
+	if (lin >= 2.0f)
+		return FORMER_GAIN_MAX;
+	long v = lround((double)lin * (double)FORMER_GAIN_ZERO);
 	return (uint32_t)(v > FORMER_GAIN_MAX ? FORMER_GAIN_MAX : v);
 }
 

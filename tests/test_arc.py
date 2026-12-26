@@ -1,5 +1,7 @@
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from openface_mixer import arc
@@ -22,6 +24,35 @@ class FindPortTest(unittest.TestCase):
 
     def test_does_not_match_inside_words(self):
         self.assertIsNone(arc.find_port(" 2 [Search]: USB-Audio - Research box"))
+
+    def test_rejects_intel_arc_gpu_and_earc_false_positives(self):
+        false_cards = """\
+ 0 [PCH            ]: HDA-Intel - Intel Arc HDMI
+ 1 [HDMI           ]: HDA-Intel - HDMI eARC Output
+ 2 [ARC            ]: HDA-Intel - Generic HDMI Audio
+"""
+        self.assertIsNone(arc.find_port(false_cards))
+        self.assertEqual(arc.find_port(" 4 [ARC]: USB-Audio - RME ARC"), "/dev/snd/midiC4D0")
+
+    def test_matches_usb_vid_pid_via_sysfs_up_to_three_parents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # USB device 2 levels above card6/device (e.g. usb_dev/iface/sub/device)
+            usb_dev = root / "usb" / "3-1"
+            dev_leaf = usb_dev / "3-1:1.0" / "sub"
+            dev_leaf.mkdir(parents=True)
+            (usb_dev / "idVendor").write_text("2a39\n")
+            (usb_dev / "idProduct").write_text("0101\n")
+            sys_sound = root / "sys_sound"
+            (sys_sound / "card6").mkdir(parents=True)
+            (sys_sound / "card6" / "device").symlink_to(dev_leaf)
+            # Even with a generic card name, VID:PID 2a39:0101 matches
+            cards = " 6 [MIDI           ]: USB-Audio - Generic MIDI\n"
+            self.assertEqual(arc.find_port(cards, sys_sound=sys_sound), "/dev/snd/midiC6D0")
+            # A different USB VID:PID is rejected even if name says ARC USB
+            (usb_dev / "idVendor").write_text("8086\n")
+            self.assertIsNone(arc.find_port(" 6 [ARC]: USB-Audio - ARC USB\n",
+                                            sys_sound=sys_sound))
 
 
 class MidiParserTest(unittest.TestCase):
@@ -49,6 +80,20 @@ class MidiParserTest(unittest.TestCase):
 
     def test_data_without_status_is_ignored(self):
         self.assertEqual(arc.MidiParser().feed([1, 2, 3]), [])
+
+    def test_sysex_capped_at_1024_bytes(self):
+        p = arc.MidiParser()
+        exact = [0xF0] + [0x01] * (arc.MidiParser.MAX_SYSEX - 2) + [0xF7]
+        self.assertEqual(len(exact), 1024)
+        self.assertEqual(p.feed(exact), [tuple(exact)])
+        # Oversized SysEx is dropped without unbounded buffer growth and parser recovers
+        oversized = [0xF0] + [0x02] * 2048 + [0xF7, 0x90, 0x36, 0x7F]
+        self.assertEqual(p.feed(oversized), [(0x90, 0x36, 0x7F)])
+        self.assertIsNone(p.sysex)
+        # Unterminated oversized SysEx also recovers on the next status byte
+        self.assertEqual(p.feed([0xF0] + [0x03] * 1500), [])
+        self.assertLessEqual(len(p.sysex), arc.MidiParser.MAX_SYSEX)
+        self.assertEqual(p.feed([0x90, 0x37, 0x7F]), [(0x90, 0x37, 0x7F)])
 
 
 class DecodeTest(unittest.TestCase):
@@ -211,11 +256,25 @@ class PortTest(unittest.TestCase):
         ours, its = os.pipe()
         os.close(ours)                              # nobody at the other end any more
         port = self.port(its)
-        port.write(arc.led_message(0, True))        # EPIPE here, ENODEV from the real device
+        self.assertFalse(port.write(arc.led_message(0, True)))
         with mock.patch.object(arc.os, "write", side_effect=OSError(19, "No such device")):
-            port.write(arc.led_message(0, False))
+            self.assertFalse(port.write(arc.led_message(0, False)))
         with mock.patch.object(arc.os, "write", side_effect=BlockingIOError):   # buffer full
-            port.write(arc.led_message(0, False))
+            self.assertFalse(port.write(arc.led_message(0, False)))
+
+    def test_set_leds_does_not_cache_failed_writes_and_retries(self):
+        ours, its = os.pipe()
+        self.addCleanup(os.close, ours)
+        port = self.port(its)
+        lit = [True] + [False] * (arc.N_KEYS - 1)
+        with mock.patch.object(arc.os, "write", side_effect=BlockingIOError):
+            self.assertFalse(port.set_leds(lit))
+        # Failed write must not be cached, so retry sends it once buffer clears
+        self.assertIsNone(port._leds[0])
+        self.assertTrue(port.set_leds(lit))
+        self.assertTrue(port._leds[0])
+        got = os.read(ours, 256)
+        self.assertIn(arc.led_message(0, True), got)
 
 
 if __name__ == "__main__":

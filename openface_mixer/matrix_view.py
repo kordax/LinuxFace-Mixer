@@ -4,9 +4,11 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QFrame, QScrollArea, QWidget
 
 from .model import (
-    FADER_MAX_DB, NEG_INF, db2pos, fader_db, fmt_db, parse_db, pos2db, submix_of,
+    FADER_MAX_DB, FADER_MIN_DB, NEG_INF, any_solo, db2pos, fader_db, fmt_db, mute_group,
+    parse_db, pos2db, strip_key, submix_of,
 )
-from .theme import ACCENT, DIM, KIND_COLOR, SANS, TEXT, font, px
+from . import theme
+from .theme import KIND_COLOR, MUTE, SANS, SOLO, font, px
 from .wheel import Wheel
 from .widgets import LevelEdit
 
@@ -122,7 +124,7 @@ class MatrixView(QWidget):
         g = self._gain(*c)
         if n and g is not None:   # an empty cell stays empty
             g += n
-            self._set(*c, None if g < -90 else min(FADER_MAX_DB, g))
+            self._set(*c, None if g < FADER_MIN_DB else min(FADER_MAX_DB, g))
 
     def mouseMoveEvent(self, e):
         if self._drag is not None and self.sel is not None:
@@ -132,8 +134,8 @@ class MatrixView(QWidget):
                 if abs(dy) >= px(4):   # less is a click; the level then moves on from here
                     self._drag = (e.position().y(), db2pos(self._gain(*self.sel)))
                 return
-            scale = 0.15 if e.modifiers() & Qt.ControlModifier else 1.0
-            db = pos2db(max(0.0, min(1.0, pos0 + dy / px(160) * scale)))
+            scale = 0.15 if e.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier) else 1.0
+            db = fader_db(pos2db(max(0.0, min(1.0, pos0 + dy / px(160) * scale))))
             self._set(*self.sel, None if db == NEG_INF else round(db, 1))
             return
         c = self._cell(e.position())
@@ -195,73 +197,180 @@ class MatrixView(QWidget):
         super().focusOutEvent(e)
         self.update()
 
+    def _visible_cols(self, left, right):
+        """Indices of columns whose x span intersects [left, right]."""
+        out = []
+        if self.n_in_cols:
+            c0 = max(0, int((left - self.LW) // self.CW))
+            c1 = min(self.n_in_cols, int((right - self.LW) // self.CW) + 1)
+            if c0 < c1:
+                out.extend(range(c0, c1))
+        if len(self.cols) > self.n_in_cols:
+            base = self.LW + self.GAP
+            c0 = max(self.n_in_cols, int((left - base) // self.CW))
+            c1 = min(len(self.cols), int((right - base) // self.CW) + 1)
+            if c0 < c1:
+                out.extend(range(c0, c1))
+        return out
+
+    def refresh_theme(self):
+        """Repaint the routing matrix with the active theme's colors."""
+        self.update()
+
     def paintEvent(self, e):
+        spec = theme.current()
+        bg_col = QColor(spec.bg)
+        accent_col = QColor(spec.accent)
+        accent_ink = QColor(spec.accent_ink)
+        well_col = QColor(spec.well)
+        alt_col = QColor(spec.bg_elev)
+        submix_col = QColor(spec.card)
+        hover_tint = QColor(accent_col)
+        hover_tint.setAlphaF(0.10)
+        submix_tint = QColor(accent_col)
+        submix_tint.setAlphaF(0.14)
+        mirror_pen = QColor(accent_col)
+        mirror_pen.setAlphaF(0.55)
+
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         ox, oy = self._origin()
-        submix = self.win.st["selected"]
-        dim, txt = DIM, TEXT
+        shown = QRectF(e.rect())
+        p.fillRect(shown, bg_col)
+        st = self.win.st
+        submix = st["selected"]
+        soloing = any_solo(st)
+        mute_groups = st["mute_groups"]
+        mirrors = st["mirror"]
+        dim, txt = QColor(spec.dim), QColor(spec.text)
+        vis_cols = self._visible_cols(shown.left(), shown.right())
+        ri_start = max(0, int((shown.top() - self.HH) // self.CH))
+        ri_end = min(len(self.rows), int((shown.bottom() - self.HH) // self.CH) + 1)
+
         # column names: they scroll sideways with the grid and stay at the top
-        p.setClipRect(QRectF(ox + self.LW, oy, self.width(), self.HH))
-        head_h = px(18)
-        p.setFont(font(SANS, 8, QFont.DemiBold))
-        if self.n_in_cols:
-            p.setPen(KIND_COLOR["in"].lighter(130))
-            p.drawText(QRectF(self._x(0), oy, self.n_in_cols * self.CW, head_h),
-                       Qt.AlignLeft | Qt.AlignVCenter, "HARDWARE INPUTS")
-        if len(self.cols) > self.n_in_cols:
-            p.setPen(KIND_COLOR["play"].lighter(130))
-            p.drawText(QRectF(self._x(self.n_in_cols), oy, px(400), head_h),
-                       Qt.AlignLeft | Qt.AlignVCenter, "PLAYBACK")
-        p.setFont(font(SANS, 11))
-        for ci, (_, _, name, color) in enumerate(self.cols):
-            lit = self.hover and self.hover[0] == ci
-            p.setPen(txt if lit else (color or dim))
-            p.drawText(QRectF(self._x(ci), oy + head_h, self.CW, self.HH - head_h - px(2)),
-                       Qt.AlignCenter,
-                       p.fontMetrics().elidedText(name, Qt.ElideRight, self.CW - px(2)))
+        if shown.top() < oy + self.HH:
+            p.setClipRect(QRectF(ox + self.LW, oy, self.width(), self.HH))
+            head_h = px(18)
+            p.setFont(font(SANS, 8, QFont.DemiBold))
+            if self.n_in_cols:
+                p.setPen(QColor(spec.kind_in).lighter(120))
+                p.drawText(QRectF(self._x(0), oy, self.n_in_cols * self.CW, head_h),
+                           Qt.AlignLeft | Qt.AlignVCenter, "HARDWARE INPUTS")
+            if len(self.cols) > self.n_in_cols:
+                p.setPen(QColor(spec.kind_play).lighter(120))
+                p.drawText(QRectF(self._x(self.n_in_cols), oy, px(400), head_h),
+                           Qt.AlignLeft | Qt.AlignVCenter, "PLAYBACK")
+            p.setFont(font(SANS, 11))
+            for ci in vis_cols:
+                kind, chans, name, color = self.cols[ci]
+                c0 = chans[0]
+                src_solo = bool(st["solo"][kind][c0])
+                src_mute = bool(st["mute"][kind][c0])
+                lit = self.hover and self.hover[0] == ci
+                x = self._x(ci)
+                if lit:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(hover_tint)
+                    p.drawRoundedRect(QRectF(x + 1, oy + head_h, self.CW - 2,
+                                             self.HH - head_h - px(1)), px(3), px(3))
+                p.setPen(SOLO if src_solo else MUTE if src_mute else (txt if lit else (color or dim)))
+                p.drawText(QRectF(x, oy + head_h, self.CW, self.HH - head_h - px(2)),
+                           Qt.AlignCenter,
+                           p.fontMetrics().elidedText(name, Qt.ElideRight, self.CW - px(2)))
+                if src_solo or src_mute:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(SOLO if src_solo else MUTE)
+                    p.drawRoundedRect(QRectF(x + px(8), oy + self.HH - px(3), self.CW - px(16),
+                                             px(2)), px(1), px(1))
+
         # row names: they scroll up and down with the grid and stay at the left
-        p.setClipRect(QRectF(ox, oy + self.HH, self.LW, self.height()))
-        for ri, (pair, name, color) in enumerate(self.rows):
-            y = self.HH + ri * self.CH
-            if pair == submix:
-                p.setPen(Qt.NoPen)
-                p.setBrush(QColor(42, 212, 255, 30))
-                p.drawRoundedRect(QRectF(ox, y + 1, self.LW - px(6), self.CH - 2), px(4), px(4))
-            lit = self.hover and self.hover[1] == ri
-            p.setPen(ACCENT if pair == submix else (txt if lit else (color or dim)))
-            p.drawText(QRectF(ox + px(4), y, self.LW - px(8), self.CH),
-                       Qt.AlignVCenter | Qt.AlignLeft,
-                       p.fontMetrics().elidedText(name, Qt.ElideRight, self.LW - px(8)))
+        if shown.left() < ox + self.LW:
+            p.setClipRect(QRectF(ox, oy + self.HH, self.LW, self.height()))
+            p.setFont(font(SANS, 11))
+            for ri in range(ri_start, ri_end):
+                pair, name, color = self.rows[ri]
+                y = self.HH + ri * self.CH
+                out_mute = bool(st["out"][pair]["mute"])
+                mirrored = strip_key("out", pair) in mirrors
+                lit = self.hover and self.hover[1] == ri
+                if pair == submix:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(submix_tint)
+                    p.drawRoundedRect(QRectF(ox, y + 1, self.LW - px(6), self.CH - 2), px(4), px(4))
+                elif lit:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(hover_tint)
+                    p.drawRoundedRect(QRectF(ox, y + 1, self.LW - px(6), self.CH - 2), px(4), px(4))
+                if mirrored:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(accent_col)
+                    p.drawRoundedRect(QRectF(ox + 1, y + px(4), px(2), self.CH - px(8)), px(1), px(1))
+                p.setPen(MUTE if out_mute else (accent_col if pair == submix else (txt if lit else (color or dim))))
+                label_x = ox + px(6 if mirrored else 4)
+                label_w = self.LW - px(14 if (out_mute or mirrored) else 8)
+                p.drawText(QRectF(label_x, y, label_w, self.CH),
+                           Qt.AlignVCenter | Qt.AlignLeft,
+                           p.fontMetrics().elidedText(name, Qt.ElideRight, label_w))
+                if out_mute:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(MUTE)
+                    p.drawEllipse(QPointF(ox + self.LW - px(9), y + self.CH / 2), px(2.5), px(2.5))
+
         # the cells, cut off where they pass under the names
         p.setClipRect(QRectF(ox + self.LW, oy + self.HH, self.width(), self.height()))
-        ink = QColor("#021012")
-        shown = QRectF(e.rect())
-        for ri, (pair, name, color) in enumerate(self.rows):
-            for ci in range(len(self.cols)):
+        p.setFont(font(SANS, 11))
+        for ri in range(ri_start, ri_end):
+            pair, _name, _color = self.rows[ri]
+            out_mute = bool(st["out"][pair]["mute"])
+            mirrored = strip_key("out", pair) in mirrors
+            eff_pair = submix_of(st, pair)
+            for ci in vis_cols:
                 r = self._rect(ci, ri)
                 if not r.intersects(shown):
                     continue
-                g, pan = self._send(ci, ri)
+                kind, chans, _cname, ccolor = self.cols[ci]
+                c0 = chans[0]
+                g, pan = st["sends"][kind][c0][eff_pair]
                 p.setPen(Qt.NoPen)
                 if g is None:
                     if pair == submix:
-                        p.setBrush(QColor("#06202e"))
+                        p.setBrush(submix_col)
                     else:
-                        p.setBrush(QColor("#04121b") if (ci + ri) % 2 else QColor("#03101a"))
+                        p.setBrush(well_col if (ci + ri) % 2 else alt_col)
                     p.drawRoundedRect(r, px(3), px(3))
                 else:
+                    src_mute = bool(st["mute"][kind][c0])
+                    mg = mute_group(st, strip_key(kind, c0), eff_pair)
+                    grp_mute = bool(mg and mute_groups[mg - 1]["on"])
+                    solo_cut = soloing and pair == submix and not st["solo"][kind][c0]
+                    silenced = out_mute or src_mute or grp_mute or solo_cut
                     k = 0.45 + 0.55 * min(1.0, db2pos(g) / db2pos(0.0))
-                    base = self.cols[ci][3] or KIND_COLOR[self.cols[ci][0]]
-                    p.setBrush(QColor(int(base.red() * k), int(base.green() * k), int(base.blue() * k)))
+                    base = ccolor or KIND_COLOR[kind]
+                    fill = QColor(int(base.red() * k), int(base.green() * k),
+                                  int(base.blue() * k))
+                    lum = 0.299 * fill.red() + 0.587 * fill.green() + 0.114 * fill.blue()
+                    ink = accent_ink if lum > 130 else txt
+                    if silenced:
+                        p.setOpacity(0.35)
+                    p.setBrush(fill)
                     p.drawRoundedRect(r, px(3), px(3))
+                    if mirrored:
+                        p.setPen(QPen(mirror_pen, 1))
+                        p.setBrush(Qt.NoBrush)
+                        p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), px(3), px(3))
                     p.setPen(ink)
                     p.drawText(r, Qt.AlignCenter, fmt_db(g))
-                    if len(self.cols[ci][1]) == 1:
+                    if len(chans) == 1:
                         # a mono source: a tick along the bottom shows where it is panned
                         tx = r.center().x() + pan * (r.width() / 2 - px(4))
                         p.setPen(QPen(ink, px(2), Qt.SolidLine, Qt.FlatCap))
                         p.drawLine(QPointF(tx, r.bottom() - px(4)), QPointF(tx, r.bottom()))
+                    if silenced:
+                        p.setOpacity(1.0)
+                        p.setPen(QPen(MUTE if (out_mute or src_mute or grp_mute) else SOLO,
+                                      max(1.0, px(1)), Qt.SolidLine, Qt.RoundCap))
+                        p.drawLine(QPointF(r.left() + px(3), r.bottom() - px(3)),
+                                   QPointF(r.right() - px(3), r.top() + px(3)))
         p.setBrush(Qt.NoBrush)
         if self.hover and self.hover != self.sel:
             p.setPen(QPen(txt, 1))
@@ -269,6 +378,6 @@ class MatrixView(QWidget):
         if self.sel:
             # the selected cell, lit while the keys act on it; the dark edge keeps the ring
             # visible on a cell of its own colour
-            for pen in (QPen(ink, px(4)), QPen(ACCENT if self.hasFocus() else dim, px(2))):
+            for pen in (QPen(bg_col, px(4)), QPen(accent_col if self.hasFocus() else dim, px(2))):
                 p.setPen(pen)
                 p.drawRoundedRect(self._rect(*self.sel), px(3), px(3))

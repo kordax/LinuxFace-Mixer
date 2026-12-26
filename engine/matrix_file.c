@@ -13,6 +13,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "matrix_file.h"
@@ -59,31 +60,39 @@ static bool all_finite(const float *v, size_t n)
 /* Reads gains and output gains at the old size into m. */
 static bool read_old_gains(struct matrix *m, FILE *f)
 {
-	static float g[OLD_N_OUT][OLD_N_SRC];
+	float (*g)[OLD_N_SRC] = malloc(sizeof(*g) * OLD_N_OUT);
 	float out[OLD_N_OUT];
-	if (!read_all(f, g, sizeof(g)) || !read_all(f, out, sizeof(out)))
+	if (g == NULL)
 		return false;
-	for (int o = 0; o < OLD_N_OUT; o++) {
-		memcpy(m->gain[o], g[o], OLD_N_IN * sizeof(float));
-		memcpy(m->gain[o] + OFM_N_IN, g[o] + OLD_N_IN, OLD_N_PLAY * sizeof(float));
-		m->out_gain[o] = out[o];
+	bool ok = read_all(f, g, sizeof(*g) * OLD_N_OUT) && read_all(f, out, sizeof(out));
+	if (ok) {
+		for (int o = 0; o < OLD_N_OUT; o++) {
+			memcpy(m->gain[o], g[o], OLD_N_IN * sizeof(float));
+			memcpy(m->gain[o] + OFM_N_IN, g[o] + OLD_N_IN, OLD_N_PLAY * sizeof(float));
+			m->out_gain[o] = out[o];
+		}
 	}
-	return true;
+	free(g);
+	return ok;
 }
 
 static bool read_previous_gains(struct matrix *m, FILE *f)
 {
-	static float g[PREVIOUS_N_OUT][PREVIOUS_N_SRC];
+	float (*g)[PREVIOUS_N_SRC] = malloc(sizeof(*g) * PREVIOUS_N_OUT);
 	float out[PREVIOUS_N_OUT];
-	if (!read_all(f, g, sizeof(g)) || !read_all(f, out, sizeof(out)))
+	if (g == NULL)
 		return false;
-	for (int o = 0; o < PREVIOUS_N_OUT; o++) {
-		memcpy(m->gain[o], g[o], PREVIOUS_N_IN * sizeof(float));
-		memcpy(m->gain[o] + OFM_N_IN, g[o] + PREVIOUS_N_IN,
-		       PREVIOUS_N_PLAY * sizeof(float));
-		m->out_gain[o] = out[o];
+	bool ok = read_all(f, g, sizeof(*g) * PREVIOUS_N_OUT) && read_all(f, out, sizeof(out));
+	if (ok) {
+		for (int o = 0; o < PREVIOUS_N_OUT; o++) {
+			memcpy(m->gain[o], g[o], PREVIOUS_N_IN * sizeof(float));
+			memcpy(m->gain[o] + OFM_N_IN, g[o] + PREVIOUS_N_IN,
+			       PREVIOUS_N_PLAY * sizeof(float));
+			m->out_gain[o] = out[o];
+		}
 	}
-	return true;
+	free(g);
+	return ok;
 }
 
 /* The optional device settings block; true if there is none or a whole one. */
@@ -104,32 +113,40 @@ static bool read_device_block(struct matrix *m, FILE *f)
 
 int ofm_matrix_load(struct ofm_shm *s, const char *path)
 {
-	static struct matrix m;
 	FILE *f = fopen(path, "rb");
 	if (f == NULL)
 		return errno == ENOENT ? -ENOENT : -EINVAL;
-	memset(&m, 0, sizeof(m));
+	struct matrix *m = calloc(1, sizeof(*m));
+	if (m == NULL) {
+		fclose(f);
+		return -ENOMEM;
+	}
 	uint32_t magic = 0, mode;
 	bool ok = read_all(f, &magic, sizeof(magic));
 	if (ok && magic == MATRIX_MAGIC)
-		ok = read_all(f, m.gain, sizeof(m.gain)) && read_all(f, m.out_gain, sizeof(m.out_gain));
+		ok = read_all(f, m->gain, sizeof(m->gain)) &&
+		     read_all(f, m->out_gain, sizeof(m->out_gain));
 	else if (ok && magic == MATRIX_MAGIC_V4)
-		ok = read_previous_gains(&m, f);
+		ok = read_previous_gains(m, f);
 	else if (ok && magic == MATRIX_MAGIC_V3)
-		ok = read_old_gains(&m, f);
+		ok = read_old_gains(m, f);
 	else if (ok && magic == MATRIX_MAGIC_V2)
-		ok = read_all(f, &mode, sizeof(mode)) && read_old_gains(&m, f);
+		ok = read_all(f, &mode, sizeof(mode)) && read_old_gains(m, f);
 	else
 		ok = false;
-	ok = ok && read_device_block(&m, f) && fgetc(f) == EOF &&
-	     all_finite(&m.gain[0][0], OFM_N_OUT * OFM_N_SRC) && all_finite(m.out_gain, OFM_N_OUT);
+	ok = ok && read_device_block(m, f) && fgetc(f) == EOF &&
+	     all_finite(&m->gain[0][0], OFM_N_OUT * OFM_N_SRC) &&
+	     all_finite(m->out_gain, OFM_N_OUT);
 	fclose(f);
-	if (!ok)
+	if (!ok) {
+		free(m);
 		return -EINVAL;
-	memcpy(s->gain, m.gain, sizeof(s->gain));
-	memcpy(s->out_gain, m.out_gain, sizeof(s->out_gain));
-	s->dev_config = m.dev_config;
-	memcpy(s->dev_cmd, m.dev_cmd, sizeof(s->dev_cmd));
+	}
+	memcpy(s->gain, m->gain, sizeof(s->gain));
+	memcpy(s->out_gain, m->out_gain, sizeof(s->out_gain));
+	s->dev_config = m->dev_config;
+	memcpy(s->dev_cmd, m->dev_cmd, sizeof(s->dev_cmd));
+	free(m);
 	return 0;
 }
 

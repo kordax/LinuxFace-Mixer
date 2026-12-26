@@ -77,7 +77,7 @@
 #define EXIT_RUNNING     3   /* another engine has the device; the service units tell systemd
                               * not to try again (RestartPreventExitStatus) */
 
-#define MAX_OBJ 2048
+#define MAX_OBJ 4096
 
 enum desktop_layout {
 	DESKTOP_AUTO,
@@ -257,17 +257,37 @@ static bool is_digiface(const struct data *d)
 	return d->be == &ofm_backend_digiface;
 }
 
-/* The Digiface's files sit in the config directory itself, other devices' in a subdirectory. */
+/* The Digiface's files sit in the config directory itself, other devices' in a subdirectory.
+ * Match openface_mixer/config.py:default_config_dir(): prefer <base>/linuxmix, falling back
+ * to <base>/openface-mixer only when <base>/linuxmix does not exist and the legacy directory
+ * already exists. */
 static void config_path(const struct data *d, const char *file, char *buf, size_t len)
 {
 	const char *xdg = getenv("XDG_CONFIG_HOME");
+	const char *home = getenv("HOME");
 	const char *sub = is_digiface(d) ? "" : d->be->key;
 	const char *sep = is_digiface(d) ? "" : "/";
+	const char *app = "linuxmix";
+	char base[PATH_MAX], preferred[PATH_MAX + 32], legacy[PATH_MAX + 32];
+	int n;
+
 	if (xdg && *xdg)
-		snprintf(buf, len, "%s/openface-mixer/%s%s%s", xdg, sub, sep, file);
+		n = snprintf(base, sizeof(base), "%s", xdg);
 	else
-		snprintf(buf, len, "%s/.config/openface-mixer/%s%s%s",
-			 getenv("HOME") ? getenv("HOME") : "/tmp", sub, sep, file);
+		n = snprintf(base, sizeof(base), "%s/.config", home ? home : "/tmp");
+	if (n < 0 || (size_t)n >= sizeof(base))
+		base[sizeof(base) - 1] = '\0';
+
+	n = snprintf(preferred, sizeof(preferred), "%s/linuxmix", base);
+	if (n >= 0 && (size_t)n < sizeof(preferred) && access(preferred, F_OK) != 0) {
+		n = snprintf(legacy, sizeof(legacy), "%s/openface-mixer", base);
+		if (n >= 0 && (size_t)n < sizeof(legacy) && access(legacy, F_OK) == 0)
+			app = "openface-mixer";
+	}
+
+	n = snprintf(buf, len, "%s/%s/%s%s%s", base, app, sub, sep, file);
+	if (len > 0 && (n < 0 || (size_t)n >= len))
+		buf[len - 1] = '\0';
 }
 
 static void capture_gain_store(struct ofm_shm *shm, unsigned int slot, float gain)
@@ -396,28 +416,36 @@ static int shm_setup(struct data *d)
 	}
 
 	struct ofm_shm *s = d->shm;
-	if (s->magic != OFM_SHM_MAGIC || s->version != OFM_SHM_VERSION) {
-		memset(s, 0, sizeof(*s));
-		char path[512];
-		config_path(d, "matrix.bin", path, sizeof(path));
-		int r = ofm_matrix_load(s, path);
-		if (r < 0)
-			ofm_matrix_default(s);
-		if (r == -ENOENT)
-			fprintf(stderr, "openface-mixer: no %s yet, using the default routing\n", path);
-		else if (r < 0)
-			fprintf(stderr, "openface-mixer: %s is damaged or not a format this engine "
-				"knows; ignoring it and using the default routing "
-				"(playback n to output n)\n", path);
-		else
-			fprintf(stderr, "openface-mixer: loaded matrix from %s\n", path);
-		s->n_src = N_SRC;
-		s->n_out = N_OUT;
-		s->version = OFM_SHM_VERSION;
-		s->magic = OFM_SHM_MAGIC;
+	/* Always reload matrix.bin cleanly on a fresh engine start instead of reusing stale SHM
+	 * left behind by a previous process (e.g. a stuck GUI solo state). */
+	memset(s, 0, sizeof(*s));
+	char path[512];
+	config_path(d, "matrix.bin", path, sizeof(path));
+	int r = ofm_matrix_load(s, path);
+	bool matrix_loaded = (r == 0);
+	if (r < 0)
+		ofm_matrix_default(s);
+	if (r == -ENOENT)
+		fprintf(stderr, "openface-mixer: no %s yet, using the default routing\n", path);
+	else if (r < 0)
+		fprintf(stderr, "openface-mixer: %s is damaged or not a format this engine "
+			"knows; ignoring it and using the default routing "
+			"(playback n to output n)\n", path);
+	else
+		fprintf(stderr, "openface-mixer: loaded matrix from %s\n", path);
+	if (matrix_loaded) {
+		s->matrix_seq = 2;
+		s->dev_seq = 2;
+	} else {
+		s->matrix_seq = 0;
+		s->dev_seq = 0;
 	}
+	s->n_src = N_SRC;
+	s->n_out = N_OUT;
+	s->version = OFM_SHM_VERSION;
 	s->engine_pid = (uint32_t)getpid();
 	s->exit_when_idle = 0;
+	__atomic_store_n(&s->magic, OFM_SHM_MAGIC, __ATOMIC_RELEASE);
 	return 0;
 }
 
@@ -536,6 +564,10 @@ static void make_link(struct data *d, struct obj *op, struct obj *ip)
 		return;
 
 	struct link_req *r = calloc(1, sizeof(*r));
+	if (r == NULL) {
+		pw_proxy_destroy(proxy);
+		return;
+	}
 	r->proxy = proxy;
 	r->out_port = op->id;
 	r->in_port = ip->id;
@@ -1927,6 +1959,10 @@ static void hw_lost(struct data *d, int err)
 	d->shm->hw_state = err == -ENODATA ? DFU_STATE_NO_REPLY : DFU_STATE_ERROR;
 	d->shm->hw_nodes = 0;
 	d->shm->rate = 0;
+	d->shm->dev_status = 0;
+	d->shm->dev_status2 = 0;
+	d->shm->hw_dsp_load = 0;
+	d->shm->hw_sync_status = 0;
 }
 
 static void *meter_thread(void *userdata)
@@ -2225,27 +2261,67 @@ static void pw_tick(struct data *d)
 	}
 }
 
+static int cmp_u32(const void *a, const void *b)
+{
+	uint32_t va = *(const uint32_t *)a;
+	uint32_t vb = *(const uint32_t *)b;
+	return (va > vb) - (va < vb);
+}
+
 static bool external_playback_linked(const struct data *d)
 {
+	if (d->n_routings <= 0)
+		return false;
+
+	uint32_t node_ids[MAX_NODES];
+	bool has_node[MAX_NODES];
+	int found_nodes = 0;
+	for (int n = 0; n < d->n_routings; n++) {
+		struct obj *node = node_by_prefix((struct data *)d, d->routings[n]->name, 1);
+		has_node[n] = node != NULL;
+		node_ids[n] = node ? node->id : 0;
+		if (node)
+			found_nodes++;
+	}
+	if (!found_nodes)
+		return false;
+
+	uint32_t target_ports[MAX_OBJ];
+	size_t n_targets = 0;
+	for (int j = 0; j < d->n_objs; j++) {
+		const struct obj *port = &d->objs[j];
+		if (port->type != 2 || port->dir_out)
+			continue;
+		for (int n = 0; n < d->n_routings; n++) {
+			if (!has_node[n] || port->node_id != node_ids[n])
+				continue;
+			const struct routing *r = d->routings[n];
+			bool matched = false;
+			for (unsigned int ch = 0; ch < r->plan.count; ch++) {
+				if (!r->plan.channels[ch].capture &&
+				    strcmp(port->name, r->plan.channels[ch].input) == 0) {
+					matched = true;
+					break;
+				}
+			}
+			if (matched) {
+				target_ports[n_targets++] = port->id;
+				break;
+			}
+		}
+	}
+	if (n_targets == 0)
+		return false;
+
+	qsort(target_ports, n_targets, sizeof(target_ports[0]), cmp_u32);
+
 	for (int i = 0; i < d->n_objs; i++) {
 		const struct obj *link = &d->objs[i];
 		if (link->type != 3)
 			continue;
-		for (int j = 0; j < d->n_objs; j++) {
-			const struct obj *port = &d->objs[j];
-			if (port->type != 2 || port->id != link->in_port || port->dir_out)
-				continue;
-			for (int n = 0; n < d->n_routings; n++) {
-				const struct routing *r = d->routings[n];
-				struct obj *node = node_by_prefix((struct data *)d, r->name, 1);
-				if (!node || port->node_id != node->id)
-					continue;
-				for (unsigned int ch = 0; ch < r->plan.count; ch++)
-					if (!r->plan.channels[ch].capture &&
-					    strcmp(port->name, r->plan.channels[ch].input) == 0)
-						return true;
-			}
-		}
+		if (bsearch(&link->in_port, target_ports, n_targets,
+			    sizeof(target_ports[0]), cmp_u32) != NULL)
+			return true;
 	}
 	return false;
 }
@@ -2338,19 +2414,28 @@ int main(int argc, char *argv[])
 	d.pw = &pw_real;
 
 	int shm = shm_setup(&d);
-	if (shm < 0)
+	if (shm < 0) {
+		pw_deinit();
 		return shm == -EBUSY ? EXIT_RUNNING : 1;
+	}
+
+	int rc = 1;
+	bool locks_ready = false;
 
 	/* The signals go to the main loop. Set up before any thread exists (libusb starts one in
 	 * create), or SIGTERM would end the process through that thread with nothing cleaned up. */
 	d.loop = pw_main_loop_new(NULL);
+	if (d.loop == NULL) {
+		fprintf(stderr, "openface-mixer: cannot create PipeWire main loop\n");
+		goto cleanup;
+	}
 	pw_loop_add_signal(pw_main_loop_get_loop(d.loop), SIGINT, do_quit, &d);
 	pw_loop_add_signal(pw_main_loop_get_loop(d.loop), SIGTERM, do_quit, &d);
 
 	d.hw = d.be->create();
 	if (d.hw == NULL) {
 		fprintf(stderr, "openface-mixer: cannot initialise the %s backend\n", d.be->name);
-		return 1;
+		goto cleanup;
 	}
 	if (d.be->attach)
 		d.be->attach(d.hw, d.shm);
@@ -2363,9 +2448,15 @@ int main(int argc, char *argv[])
 	pthread_condattr_init(&monotonic);
 	pthread_condattr_setclock(&monotonic, CLOCK_MONOTONIC);
 	pthread_cond_init(&d.meter_wake, &monotonic);
+	pthread_condattr_destroy(&monotonic);
+	locks_ready = true;
 
 	/* The hardware mixer needs no PipeWire; selected virtual sinks are loaded when available. */
 	d.context = pw_context_new(pw_main_loop_get_loop(d.loop), NULL, 0);
+	if (d.context == NULL) {
+		fprintf(stderr, "openface-mixer: cannot create PipeWire context\n");
+		goto cleanup;
+	}
 	capture_levels_load(&d, true);
 	nodes_load(&d);
 	relink(&d);
@@ -2373,12 +2464,18 @@ int main(int argc, char *argv[])
 
 	struct timespec interval = { 0, HW_TICK_MS * 1000000L };
 	d.hw_timer = pw_loop_add_timer(pw_main_loop_get_loop(d.loop), hw_tick, &d);
+	if (d.hw_timer == NULL) {
+		fprintf(stderr, "openface-mixer: cannot create hardware tick timer\n");
+		goto cleanup;
+	}
 	pw_loop_update_timer(pw_main_loop_get_loop(d.loop), d.hw_timer, &interval, &interval, false);
 	d.meter_thread_started = pthread_create(&d.meter_thread, NULL, meter_thread, &d) == 0;
 
 	fprintf(stderr, "openface-mixer: engine running for the %s\n", d.be->name);
 	pw_main_loop_run(d.loop);
+	rc = 0;
 
+cleanup:
 	/* the hardware mixer keeps running with the last mix, like TotalMix's stored state */
 	if (d.meter_thread_started) {
 		pthread_mutex_lock(&d.usb_lock);
@@ -2387,8 +2484,14 @@ int main(int argc, char *argv[])
 		pthread_mutex_unlock(&d.usb_lock);
 		pthread_join(d.meter_thread, NULL);
 	}
-	pw_loop_destroy_source(pw_main_loop_get_loop(d.loop), d.hw_timer);
-	d.be->destroy(d.hw);
+	if (d.hw_timer && d.loop)
+		pw_loop_destroy_source(pw_main_loop_get_loop(d.loop), d.hw_timer);
+	if (d.hw)
+		d.be->destroy(d.hw);
+	if (locks_ready) {
+		pthread_cond_destroy(&d.meter_wake);
+		pthread_mutex_destroy(&d.usb_lock);
+	}
 	d.shm->hw_levels = 0;
 	d.shm->hw_state = DFU_STATE_NO_DEVICE;
 	d.shm->engine_pid = 0;
@@ -2396,9 +2499,11 @@ int main(int argc, char *argv[])
 	if (d.core)
 		pw_drop(&d);
 	nodes_free(&d);
-	pw_context_destroy(d.context);
-	pw_main_loop_destroy(d.loop);
+	if (d.context)
+		pw_context_destroy(d.context);
+	if (d.loop)
+		pw_main_loop_destroy(d.loop);
 	munmap(d.shm, sizeof(struct ofm_shm));
 	pw_deinit();
-	return 0;
+	return rc;
 }

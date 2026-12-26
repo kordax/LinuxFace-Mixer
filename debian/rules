@@ -1,0 +1,23 @@
+#!/usr/bin/make -f
+
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+include /usr/share/dpkg/buildflags.mk
+
+%:
+	dh $@ --with python3
+
+override_dh_auto_build:
+	$(MAKE) engine \
+		CFLAGS="$(CFLAGS) $(CPPFLAGS) -Wall -Wextra -Wno-unused-parameter" \
+		LDFLAGS="$(LDFLAGS)"
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	python3 -m unittest discover -s tests -t . -v
+endif
+
+override_dh_auto_install:
+	DESTDIR=$(CURDIR)/debian/linuxface-mixer PREFIX=/usr OPENFACE_PKG=none ./scripts/install.sh
+
+override_dh_installsystemduser:
+	dh_installsystemduser --no-enable --no-start

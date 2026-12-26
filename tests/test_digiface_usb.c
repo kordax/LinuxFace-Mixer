@@ -371,8 +371,18 @@ static void check_sync(const struct ofm_backend *be, void *h)
 	expect("idle sync", be->sync(h, &s, false), 0);
 	expect("idle sync is silent", n_ctl + n_bulk, 0);
 
-	/* a changed gain sends that gain and nothing else */
+	/* changing gain without bumping matrix_seq is skipped (seqlock dirty-skip) */
 	s.gain[0][0] = 0.25f;
+	expect("skipped when matrix_seq unchanged", be->sync(h, &s, false), 0);
+	expect("nothing sent without seq bump", n_ctl + n_bulk, 0);
+
+	/* odd matrix_seq means GUI is mid-write: skipped so torn mix never reaches hardware */
+	s.matrix_seq++;
+	expect("skipped while matrix_seq odd", be->sync(h, &s, false), 0);
+	expect("nothing sent while seq odd", n_ctl + n_bulk, 0);
+
+	/* a changed gain sends that gain and nothing else once matrix_seq is even */
+	s.matrix_seq++;
 	expect("gain change", be->sync(h, &s, false), 0);
 	expect("one command", n_words, 1);
 	expect("the node's new gain", words[0], 0x2000);
@@ -381,6 +391,7 @@ static void check_sync(const struct ofm_backend *be, void *h)
 	/* a new crosspoint takes a free node: route, then gain */
 	forget();
 	s.gain[5][3] = 1.0f;
+	s.matrix_seq += 2;
 	expect("new route", be->sync(h, &s, false), 0);
 	expect("two commands", n_words, 2);
 	expect("route input 4 to output 6", words[0], 0x40000000u | 35 << 16 | 5 << 9 | 3);
@@ -391,6 +402,7 @@ static void check_sync(const struct ofm_backend *be, void *h)
 	forget();
 	s.gain[0][0] = 0.0f;
 	s.gain[7][OFM_N_IN + 1] = 2.0f;
+	s.matrix_seq += 2;
 	expect("swap", be->sync(h, &s, false), 0);
 	expect("three commands", n_words, 3);
 	expect("node 0's gain to 0 first", words[0], 0);
@@ -402,6 +414,7 @@ static void check_sync(const struct ofm_backend *be, void *h)
 	/* an output fader is one control write */
 	forget();
 	s.out_gain[1] = 0.0f;
+	s.matrix_seq += 2;
 	expect("mute an output", be->sync(h, &s, false), 0);
 	expect("no mixer commands", n_bulk, 0);
 	expect("one control write", n_ctl, 1);
@@ -413,6 +426,7 @@ static void check_sync(const struct ofm_backend *be, void *h)
 	s.gain[35][OFM_N_IN + 35] = 0.5f;
 	s.gain[1][33] = 1.0f;
 	s.out_gain[35] = 0.5f;
+	s.matrix_seq += 2;
 	expect("other interfaces' channels", be->sync(h, &s, false), 0);
 	expect("send nothing", n_ctl + n_bulk, 0);
 
@@ -479,12 +493,14 @@ static void check_route_limit(const struct ofm_backend *be, void *h)
 	/* output 1 goes silent: its 66 nodes go to the crosspoints that were left out */
 	for (int k = 0; k < OFM_N_SRC; k++)
 		s.gain[0][k] = 0.0f;
+	s.matrix_seq += 2;
 	expect("still short of nodes", be->sync(h, &s, false), -ENOSPC);
 	expect("all nodes in use again", be->routes(h), N_NODES);
 	expect("66 freed, 66 routed with their gain", n_words, 66 + 2 * 66);
 	/* and with outputs 2 and 3 silent as well, everything fits */
 	for (int k = 0; k < OFM_N_SRC; k++)
 		s.gain[1][k] = s.gain[2][k] = 0.0f;
+	s.matrix_seq += 2;
 	expect("fits", be->sync(h, &s, false), 0);
 	expect("routes in use", be->routes(h), all - 3 * 66);
 	expect("the device mixes all of it", mixes(&s), 1);
@@ -501,6 +517,7 @@ static void check_unplug(const struct ofm_backend *be, void *h)
 	expect("sync before the unplug", be->sync(h, &s, true), 0);
 	dev.transfer_err = LIBUSB_ERROR_NO_DEVICE;
 	s.gain[0][0] = 1.0f;
+	s.matrix_seq += 2;
 	expect("sync on a lost device", be->sync(h, &s, false), LIBUSB_ERROR_NO_DEVICE);
 	expect("status on a lost device", be->status(h, &s, &reset), LIBUSB_ERROR_NO_DEVICE);
 	expect("meters on a lost device", be->meters(h, &s), LIBUSB_ERROR_NO_DEVICE);

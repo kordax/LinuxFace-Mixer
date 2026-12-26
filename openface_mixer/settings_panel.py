@@ -5,7 +5,7 @@ import html
 import re
 import threading
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QFrame, QGridLayout,
@@ -13,9 +13,10 @@ from PySide6.QtWidgets import (
     QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
-from . import hdspe, sinks, theme, updater
+from . import engine as engine_mod, hdspe, sinks, theme, updater
 from .config import (
-    PEAK_HOLDS, UI_SCALES, load_meter_prefs, load_ui, load_update_prefs, save_ui,
+    PEAK_HOLDS, UI_SCALES, load_meter_prefs, load_panel_prefs, load_theme, load_ui,
+    load_update_prefs, save_ui,
 )
 from .devices import DEVICES, UFX_INPUT_DEVICES, connected, group_title
 from .hardware import (
@@ -33,6 +34,8 @@ SHORTCUTS = (
     ("Window", (
         ("Ctrl+,", "Show or hide settings"),
         ("Ctrl+1, Ctrl+2", "Mixer, Matrix"),
+        ("Ctrl+Shift+L, Ctrl+Shift+F, Ctrl+Shift+I, Ctrl+Shift+M, Ctrl+Shift+B", "Toggle rail, faceplate, inspector, monitor dock, blade mode"),
+        ("Ctrl+=, Ctrl++, Ctrl+-, Ctrl+0", "Increase, decrease, or reset UI scale"),
         ("Tab, Shift+Tab", "Next, previous control"),
         ("Esc", "Cancel Store or typing"),
         ("Ctrl+Q", "Quit"),
@@ -102,23 +105,35 @@ PLACE = {
 }
 WIDE_TABS = ("control",)      # one section across the page; the others are columns
 
+PANEL_OPTIONS = (
+    ("rail", "Left navigation rail"),
+    ("faceplate", "RME UCX II faceplate"),
+    ("inspector", "Deep DSP inspector"),
+    ("monitor_dock", "Bottom monitor dock"),
+    ("blade", "Horizontal blade strips"),
+)
 
-def tab_icon(svg, size):
+
+def tab_icon(svg, size, dpr=None):
     """A tab's icon: soft while the tab is not chosen, cyan while it is. None without QtSvg."""
     try:
         from PySide6.QtSvg import QSvgRenderer
     except ImportError:
         return None
+    ratio = round(theme.app_dpr(dpr), 2)
+    phys = max(1, int(round(size * ratio)))
     icon = QIcon()
     for state, color in ((QIcon.Off, theme.SOFT), (QIcon.On, theme.CYAN)):
-        pm = QPixmap(size, size)
+        pm = QPixmap(phys, phys)
+        pm.setDevicePixelRatio(ratio)
         pm.fill(Qt.transparent)
         painter = QPainter(pm)
         painter.setRenderHint(QPainter.Antialiasing)
         QSvgRenderer((
             '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" '
             f'stroke="{color.name()}" stroke-width="1.5" stroke-linecap="round" '
-            f'stroke-linejoin="round">{svg}</svg>').encode()).render(painter)
+            f'stroke-linejoin="round">{svg}</svg>').encode()).render(
+            painter, QRectF(0, 0, size, size))
         painter.end()
         icon.addPixmap(pm, QIcon.Normal, state)
     return icon
@@ -208,9 +223,19 @@ def udev_rule_hint(dev):
             "<tt>sudo udevadm control --reload &amp;&amp; sudo udevadm trigger</tt>")
 
 
-# a status light is cyan when on (active, locked, linked), red when something needs attention
-# and grey when off or not known yet
-CYAN, RED, OFF = theme.CYAN.name(), theme.RED.name(), theme.MUTED
+# a status light uses the active theme's accent when on (active, locked, linked), danger
+# when something needs attention and muted when off or not known yet
+
+
+def __getattr__(name):
+    """Dynamic fallback for legacy CYAN/RED/OFF module attribute imports."""
+    if name == "CYAN":
+        return theme.CYAN.name()
+    if name == "RED":
+        return theme.RED.name()
+    if name == "OFF":
+        return theme.MUTED
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def light(color, text=""):
@@ -242,7 +267,7 @@ def desktop_audio_status(dev, st, status):
                 entries.append(("Output", f"{endpoint['name']}: {label}",
                                 "desktop_play_links", pcm // 2))
     if not entries:
-        return light(OFF, "None selected"), "No Desktop Audio hardware ports selected."
+        return light(theme.MUTED, "None selected"), "No Desktop Audio hardware ports selected."
 
     known = bool(status and status["processing"] and status.get("pipewire") and
                  "desktop_play_links" in status and "desktop_capture_links" in status)
@@ -252,17 +277,17 @@ def desktop_audio_status(dev, st, status):
         linked += is_linked
         lines.append(f"{kind}: {name} — {'Linked' if is_linked else 'Not linked' if known else 'Unknown'}")
     if not status:
-        value = light(RED, "Engine stopped")
+        value = light(theme.RED.name(), "Engine stopped")
     elif not status["processing"]:
-        value = light(RED, "Engine not responding")
+        value = light(theme.RED.name(), "Engine not responding")
     elif not status.get("pipewire"):
-        value = light(RED, "PipeWire unavailable")
+        value = light(theme.RED.name(), "PipeWire unavailable")
     elif not known:
-        value = light(OFF, "Link status unavailable")
+        value = light(theme.MUTED, "Link status unavailable")
     elif linked == len(entries):
-        value = light(CYAN, "Linked")
+        value = light(theme.CYAN.name(), "Linked")
     else:
-        value = light(RED, f"{linked} of {len(entries)} linked")
+        value = light(theme.RED.name(), f"{linked} of {len(entries)} linked")
     return value, "Desktop Audio hardware links:\n" + "\n".join(lines)
 
 
@@ -274,7 +299,7 @@ def speaker_pair(label):
 
 def hw_color(state):
     """The light of an engine hardware state (engine.HW_STATES), here and in the top bar."""
-    return {"active": CYAN, "starting": OFF}.get(state, RED)
+    return {"active": theme.CYAN.name(), "starting": theme.MUTED}.get(state, theme.RED.name())
 
 
 def hw_state(dev, state):
@@ -354,15 +379,26 @@ def ask(parent, title, text, action):
 class Led(QLabel):
     """Lock state: lit when locked or in sync, grey when not; the word says which."""
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._state = None
+        self._state_set = False
+
     def set_state(self, s):
-        self.setText(light(CYAN if s in ("Lock", "Sync") else OFF, s or "—"))
+        self._state = s
+        self._state_set = True
+        color = theme.CYAN.name() if s in ("Lock", "Sync") else theme.MUTED
+        self.setText(light(color, s or "—"))
+
+    def refresh_theme(self):
+        if self._state_set:
+            self.set_state(self._state)
 
 
 class SyncLight(QLabel):
     """A small light beside a clock source combo: green while the interface actually runs
     from the chosen source, grey while it does not (or the state is unknown). The tooltip
     names the current source; item is the combo's entry for it where the two differ."""
-    ON = "#56e39f"
 
     def __init__(self, combo, parent=None):
         super().__init__(parent)
@@ -378,7 +414,7 @@ class SyncLight(QLabel):
 
     def refresh(self):
         on = self.current not in (None, "—") and self.item == self.combo.currentText()
-        self.setText(light(self.ON if on else OFF))
+        self.setText(light(theme.current().ok if on else theme.MUTED))
         self.setToolTip(("Running from this source" if on else
                          f"Running from: {self.current}") if self.current else
                         "Current source unknown")
@@ -452,6 +488,15 @@ class ClickOnlyComboBox(QComboBox):
     def wheelEvent(self, e):
         e.ignore()
 
+    def showPopup(self):
+        fm = self.fontMetrics()
+        widest = 0
+        for i in range(self.count()):
+            widest = max(widest, fm.horizontalAdvance(self.itemText(i)))
+        if widest > 0:
+            self.view().setMinimumWidth(max(self.width(), widest + px(44)))
+        super().showPopup()
+
 
 class ClickOnlySpinBox(QSpinBox):
     """A settings value changes only by clicking its arrows or typing."""
@@ -503,9 +548,12 @@ class SettingsPanel(QWidget):
     control_mixer_shown_changed = Signal()
     names_changed = Signal(bool)     # custom channel names on / off (st["custom_names"])
     meters_changed = Signal()        # a meter option changed (meter_prefs, saved in ui.json)
+    meter_mode_changed = Signal(object)  # pre/post-FX or pre/post-fader metering mode
     layout_stored = Signal(int)      # store the channel layout shown in this slot
     layout_recalled = Signal(int)    # show the channels as this slot has them
     ui_scale_changed = Signal(float) # chosen scale; the window reopens laid out at it
+    theme_changed = Signal(str)      # chosen UI theme key
+    panel_toggled = Signal(str, bool)  # workspace panel key, visible
     restart_requested = Signal()
     update_waiting = Signal(bool)    # a check found an update (the gear button shows a dot)
     _update_result = Signal(str, object)  # (step, result or UpdateError), from a worker thread
@@ -517,6 +565,11 @@ class SettingsPanel(QWidget):
         self.hw = hw
         self.dev = dev
         self.st = st
+        self._last_hw_mixer = None
+        self._last_profile = None
+        self._last_telemetry = None
+        self._last_rate_error = None
+        self._last_rd_off_warning = False
         lay = self._build_frame()
 
         box = Section("DEVICE", collapsible=False)
@@ -543,10 +596,7 @@ class SettingsPanel(QWidget):
             self.solos_toggle = QPushButton("Solo")
             self.mutes_toggle.setCheckable(True)
             self.solos_toggle.setCheckable(True)
-            for button, color in ((self.mutes_toggle, theme.MUTE), (self.solos_toggle, theme.SOLO)):
-                button.setStyleSheet(
-                    "QPushButton:checked, QPushButton:checked:hover{"
-                    f"background:{color.name()};border-color:{color.name()};color:#0b0f1c}}")
+            self._apply_global_toggle_styles()
             self.mutes_toggle.setToolTip("Temporarily clear or restore the active mutes")
             self.solos_toggle.setToolTip("Temporarily clear or restore the active solos")
             self.reverb_toggle = QPushButton("Reverb")
@@ -567,11 +617,17 @@ class SettingsPanel(QWidget):
         # to do about a problem goes in the note below the rows
         eng = Section("STATUS")
         el = QGridLayout(eng)
-        if dev.key == "digiface":
+        if dev.bus == "USB":
             self._build_card_profile(el)
         self.hw_label, self.routes_label, self.eng_label, self.desktop_audio_label = (
             self._status_row(el, key) for key in ("Hardware mixer", "Routes", "Engine",
                                                   "Desktop Audio"))
+        self.dsp_load_label = None
+        self.meter_mode_combo = None
+        if dev.fx is not None or getattr(dev, "supports_pre_post_meters", False) or getattr(dev, "supports_telemetry", False):
+            self.dsp_load_label = self._status_row(el, "DSP load")
+        if dev.fx is not None or getattr(dev, "supports_pre_post_meters", False) or getattr(dev, "supports_meter_mode", False):
+            self._build_meter_mode(el)
         self.status_note = QLabel()
         self.status_note.setObjectName("note")
         self.status_note.setWordWrap(True)
@@ -695,6 +751,15 @@ class SettingsPanel(QWidget):
                 page.ensureWidgetVisible(widget, 0, px(8))
                 return
 
+    def _apply_global_toggle_styles(self):
+        if not hasattr(self, "mutes_toggle"):
+            return
+        ink = theme.current().accent_ink
+        for button, color in ((self.mutes_toggle, theme.MUTE), (self.solos_toggle, theme.SOLO)):
+            button.setStyleSheet(
+                "QPushButton:checked, QPushButton:checked:hover{"
+                f"background:{color.name()};border-color:{color.name()};color:{ink}}}")
+
     def _show_strip(self):
         for key, value in (("Hardware mixer", self.hw_label), ("Engine", self.eng_label),
                            ("Desktop Audio", self.desktop_audio_label)):
@@ -733,10 +798,12 @@ class SettingsPanel(QWidget):
             self.desktop_audio_notes[side] = note
             button = QPushButton(f"+  {add}")
             button.setObjectName("addDevice")
+            button.setMinimumHeight(px(30))
             button.setCursor(Qt.PointingHandCursor)
             button.clicked.connect(self._desktop_add_output if side == "out"
                                    else self._desktop_add_input)
             col.addWidget(button, 0, Qt.AlignLeft)
+            col.addSpacing(px(6))
             self.desktop_audio_add[side] = button
             lay.addWidget(box)
         self._refresh_desktop_audio_button()
@@ -942,9 +1009,14 @@ class SettingsPanel(QWidget):
         name = QLineEdit(endpoint["name"])
         name.setObjectName("deviceName")
         name.setMaxLength(sinks.NAME_MAX)
-        name.setToolTip("The name your sound settings show")
+        name.setMinimumWidth(px(170))
+        name.setCursorPosition(0)
+        name.setToolTip(endpoint["name"])
         name.editingFinished.connect(
-            lambda i=endpoint["id"], edit=name: edit.isModified() and self._desktop_rename(i, edit))
+            lambda i=endpoint["id"], edit=name: (
+                edit.isModified() and self._desktop_rename(i, edit),
+                edit.setCursorPosition(0),
+            ))
         top.addWidget(name, 1)
         kind = ClickOnlyComboBox()
         kind.setObjectName("deviceFormat")
@@ -1094,6 +1166,28 @@ class SettingsPanel(QWidget):
         self.scale_combo.setCurrentIndex(self._scale_index(scale))
         self.scale_combo.activated.connect(self._scale_activated)
         wl.addWidget(self.scale_combo, 0, 1)
+        wl.addWidget(key_label("Theme"), 1, 0)
+        self.theme_combo = ClickOnlyComboBox()
+        for key, label in theme.theme_list():
+            self.theme_combo.addItem(label, key)
+        active_theme = load_theme()
+        idx = self.theme_combo.findData(active_theme)
+        if idx < 0:
+            idx = self.theme_combo.findData(theme.current().key)
+        self.theme_combo.setCurrentIndex(max(0, idx))
+        self.theme_combo.setToolTip("Switch the mixer theme palette immediately.")
+        self.theme_combo.activated.connect(
+            lambda i: self.theme_changed.emit(self.theme_combo.itemData(i)))
+        wl.addWidget(self.theme_combo, 1, 1)
+        wl.addWidget(key_label("Panels"), 2, 0, 1, 2)
+        saved_panels = load_panel_prefs()
+        default_panels = theme.current().default_panels
+        self.panel_boxes = {}
+        for offset, (key, label) in enumerate(PANEL_OPTIONS):
+            cb = self.panel_boxes[key] = QCheckBox(label)
+            cb.setChecked(saved_panels.get(key, default_panels.get(key, False)))
+            cb.toggled.connect(lambda on, k=key: self.panel_toggled.emit(k, on))
+            wl.addWidget(cb, 3 + offset, 0, 1, 2)
         wl.setColumnStretch(1, 1)
         ml.setColumnStretch(1, 1)
         self.scale_combo.setToolTip("Lays the whole window out larger or smaller, on top of the "
@@ -1238,6 +1332,57 @@ class SettingsPanel(QWidget):
         else:
             self.shown_changed.emit()
 
+    def set_theme_value(self, key):
+        """Update the theme combo box silently without emitting theme_changed."""
+        idx = self.theme_combo.findData(key)
+        if idx < 0:
+            idx = self.theme_combo.findData(theme.theme_key(key))
+        if idx >= 0:
+            self.theme_combo.blockSignals(True)
+            self.theme_combo.setCurrentIndex(idx)
+            self.theme_combo.blockSignals(False)
+
+    def set_panel_values(self, panels_dict):
+        """Update workspace panel checkboxes silently without emitting panel_toggled."""
+        if not isinstance(panels_dict, dict):
+            return
+        for key, cb in self.panel_boxes.items():
+            if key in panels_dict:
+                cb.blockSignals(True)
+                cb.setChecked(bool(panels_dict[key]))
+                cb.blockSignals(False)
+
+    def refresh_theme(self):
+        """Refresh theme-dependent icons, inline HTML labels, LEDs and toggle QSS."""
+        for key, _title, _about, svg in TABS:
+            icon = tab_icon(svg, px(16))
+            if icon is not None:
+                self.tab_buttons[key].setIcon(icon)
+                self.tab_buttons[key].setIconSize(QSize(px(16), px(16)))
+        self._apply_global_toggle_styles()
+        if hasattr(self, "keys_list"):
+            self.keys_list.setText(self._shortcuts_html())
+        for led in self.findChildren(Led):
+            led.refresh_theme()
+        for sync_light in self.findChildren(SyncLight):
+            sync_light.refresh()
+        if self._last_hw_mixer is not None:
+            self._update_hw_mixer(*self._last_hw_mixer)
+        self._show_strip()
+        if self._last_profile is not None:
+            self.update_profile(*self._last_profile)
+        if self._last_telemetry is not None:
+            self.update_telemetry(self._last_telemetry)
+        if self._last_rate_error is not None and hasattr(self, "rate"):
+            self.rate.setText(f"<span style='color:{theme.RED.name()}'>{self._last_rate_error}</span>")
+        if self._last_rd_off_warning and hasattr(self, "rd_info"):
+            self.rd_info.setText(
+                f"<span style='color:{theme.RED.name()}'>Settings are off: see the driver "
+                "note under Status.</span>")
+        for box in self.findChildren(Section):
+            box.update()
+        self.update()
+
     def _scale_index(self, scale):
         for i in range(self.scale_combo.count()):
             if abs(float(self.scale_combo.itemData(i)) - scale) < 1e-6:
@@ -1306,10 +1451,7 @@ class SettingsPanel(QWidget):
         self._show_pending(None, [], None, quiet=True)
         self._run_update_step("check")      # what this channel has
 
-    def _build_shortcuts(self, lay):
-        """The keyboard shortcuts in one place, beside Updates on the About tab."""
-        box = self.keys_box = Section("KEYBOARD SHORTCUTS")
-        bl = QVBoxLayout(box)
+    def _shortcuts_html(self):
         rows = ""
         for where, keys in SHORTCUTS:
             if (where.startswith("Effects") and self.dev.fx is None
@@ -1321,7 +1463,13 @@ class SettingsPanel(QWidget):
                 rows += (f"<tr><td style='padding-right:{px(8)}px;white-space:nowrap'>"
                          f"{html.escape(key)}</td>"
                          f"<td style='color:{theme.MUTED}'>{html.escape(what)}</td></tr>")
-        self.keys_list = QLabel(f"<table cellspacing='0' cellpadding='{px(1)}'>{rows}</table>")
+        return f"<table cellspacing='0' cellpadding='{px(1)}'>{rows}</table>"
+
+    def _build_shortcuts(self, lay):
+        """The keyboard shortcuts in one place, beside Updates on the About tab."""
+        box = self.keys_box = Section("KEYBOARD SHORTCUTS")
+        bl = QVBoxLayout(box)
+        self.keys_list = QLabel(self._shortcuts_html())
         self.keys_list.setWordWrap(True)
         bl.addWidget(self.keys_list)
         lay.addWidget(box)
@@ -1526,12 +1674,80 @@ class SettingsPanel(QWidget):
         self.status_note.setVisible(bool(text))
 
     def _build_card_profile(self, grid):
-        """The Digiface's PipeWire profile, at the top of the STATUS section."""
+        """The USB interface's PipeWire profile, at the top of the STATUS section."""
         self.profile = self._status_row(grid, "Card profile")
         self.recording = self._status_row(grid, "Recording")
         self.pro_btn = QPushButton("Record all inputs (Pro Audio)…")
         self.pro_btn.clicked.connect(self._enable_pro)
+        self.pro_btn.hide()
         grid.addWidget(self.pro_btn, grid.rowCount(), 0, 1, 2)
+
+    def _build_meter_mode(self, grid):
+        """Hardware metering point selector (Pre/Post-FX, Pre/Post-Fader) on the Interface tab."""
+        modes = getattr(engine_mod, "METER_MODES", (
+            ("Post-FX", 0), ("Pre-FX", 1), ("Post-Fader", 2), ("Pre-Fader", 3),
+        ))
+        r = grid.rowCount()
+        grid.addWidget(key_label("Metering"), r, 0)
+        combo = self.meter_mode_combo = ClickOnlyComboBox()
+        for entry in modes:
+            if isinstance(entry, tuple) and len(entry) == 2:
+                label, val = entry
+            else:
+                label, val = str(entry), entry
+            combo.addItem(label, val)
+        default_val = modes[0][1] if modes and isinstance(modes[0], tuple) else 0
+        saved = load_ui().get("meter_mode", default_val)
+        idx = combo.findData(saved)
+        combo.setCurrentIndex(idx if idx >= 0 else 0)
+        combo.setToolTip("Where the interface taps hardware meters (Pre/Post-FX or Pre/Post-Fader)")
+        combo.activated.connect(self._meter_mode_chosen)
+        grid.addWidget(combo, r, 1)
+
+    def _meter_mode_chosen(self, i):
+        val = self.meter_mode_combo.itemData(i)
+        try:
+            save_ui(meter_mode=val)
+        except OSError:
+            pass
+        self.meter_mode_changed.emit(val)
+
+    def update_telemetry(self, info):
+        """Display DSP load readout from engine.read_hw_telemetry() (tuple or dict)."""
+        self._last_telemetry = info
+        if self.dsp_load_label is None:
+            return
+        if info is None:
+            self.dsp_load_label.setText("—")
+            self.dsp_load_label.setToolTip("")
+            return
+        avail = vers = sync_status = None
+        if isinstance(info, (tuple, list)):
+            if len(info) >= 2:
+                sync_status = info[1]
+        elif isinstance(info, dict):
+            avail = info.get("dsp_avail", info.get("avail"))
+            vers = info.get("dsp_vers", info.get("version"))
+            sync_status = info.get("sync_status")
+        from .model import decode_dsp_load
+        pct, decoded_vers = decode_dsp_load(info)
+        if pct is None:
+            self.dsp_load_label.setText("—")
+            self.dsp_load_label.setToolTip("")
+            return
+        if vers is None:
+            vers = decoded_vers
+        color = theme.RED.name() if pct >= 85 else theme.CYAN.name()
+        text = light(color, f"{pct:.0f}%")
+        if vers:
+            text += f" <span style='color:{theme.MUTED}'>(v{vers})</span>"
+        self.dsp_load_label.setText(text)
+        tip = f"DSP load: {pct:.1f}%"
+        if avail is not None:
+            tip += f" (available: {avail})"
+        if sync_status:
+            tip += f" · sync status: 0x{int(sync_status):04x}"
+        self.dsp_load_label.setToolTip(tip)
 
     # ------------------------------------------------------- Fireface 802, UCX II and UFX FW
     def _build_latter(self, lay):
@@ -1604,13 +1820,15 @@ class SettingsPanel(QWidget):
         another reason it can't be shown, as read_failure())."""
         if st is None:
             text, tip = why or (f"{self.dev.name.replace('RME ', '')} not connected", "")
+            self._last_rate_error = text
             self.cur_src.set_current(None)
-            self.rate.setText(f"<span style='color:#ff2a4f'>{text}</span>")
+            self.rate.setText(f"<span style='color:{theme.RED.name()}'>{text}</span>")
             self.rate.setToolTip(tip)
             for led, rate in self.sync_widgets:
                 led.set_state(None)
                 rate.setText("—")
             return
+        self._last_rate_error = None
         self.cur_src.set_current(st["source"])
         self.rate.setText(f"{st['rate'] / 1000:g} kHz" if st["rate"] else "—")
         self.rate.setToolTip("")
@@ -1623,6 +1841,8 @@ class SettingsPanel(QWidget):
         hw[key] = value
         if "edited" in hw:     # FireWire: from now on the configuration is the user's
             hw["edited"] = True
+        if "clock_edited" in hw:
+            hw["clock_edited"] = True
         self.hw_changed.emit()
 
     def update_latter_status(self, word):
@@ -1807,13 +2027,16 @@ class SettingsPanel(QWidget):
             self._updating = False
         self.rd_opts.setVisible(st is not None)
         if st is None:
+            self._last_rd_off_warning = False
             self.rd_info.setText("")
             self._show_fw_status(None, read_failure(self.hw, "Card"))
             return
         if not usable:
-            self.rd_info.setText(f"<span style='color:{RED}'>Settings are off: see the driver "
+            self._last_rd_off_warning = True
+            self.rd_info.setText(f"<span style='color:{theme.RED.name()}'>Settings are off: see the driver "
                                  "note under Status.</span>")
         else:
+            self._last_rd_off_warning = False
             info = "snd-hdspe driver" if st["driver"] == hdspe.HDSPE else "snd-hdspm driver"
             if st["firmware"]:
                 info += f", firmware {st['firmware']}"
@@ -1841,8 +2064,9 @@ class SettingsPanel(QWidget):
     def _enable_pro(self):
         if not self._card_name:
             return
+        short = self.dev.name.replace("RME ", "")
         if ask(self, "Switch profile",
-               "Switch the Digiface to the Pro Audio profile?\n\n"
+               f"Switch the {short} to the Pro Audio profile?\n\n"
                "Apps can then record all of its hardware inputs. Its output device gets a new "
                "name ending in pro-output-0, so apps that play to it directly may need it "
                "chosen again. Audio may drop out for a moment.", "Switch profile"):
@@ -1853,9 +2077,11 @@ class SettingsPanel(QWidget):
         try:
             if ctrls is None:
                 text, tip = read_failure(self.hw, "Digiface")
-                self.rate.setText(f"<span style='color:#ff2a4f'>{text}</span>")
+                self._last_rate_error = text
+                self.rate.setText(f"<span style='color:{theme.RED.name()}'>{text}</span>")
                 self.rate.setToolTip(tip)
                 return
+            self._last_rate_error = None
             self.rate.setToolTip("")
             src = ctrls.get("Sync Source")
             if src:
@@ -1889,6 +2115,7 @@ class SettingsPanel(QWidget):
     def update_hw_mixer(self, status, engine_error=None):
         """status: Engine.status() dict, or None if the engine is not running (engine_error:
         why it could not be started)."""
+        self._last_hw_mixer = (status, engine_error)
         self._update_hw_mixer(status, engine_error)
         self._show_strip()
 
@@ -1899,7 +2126,7 @@ class SettingsPanel(QWidget):
         if status is None:
             self.hw_label.setText("—")
             self.routes_label.setText("—")
-            self.eng_label.setText(light(RED, "Stopped"))
+            self.eng_label.setText(light(theme.RED.name(), "Stopped"))
             self.show_status_note(html.escape(engine_error) if engine_error else
                                   "The hardware keeps its last mix. Start the engine to "
                                   "change it.")
@@ -1916,19 +2143,20 @@ class SettingsPanel(QWidget):
                                      else "")
         else:
             self.routes_label.setText("—")
-        self.eng_label.setText(light(CYAN, "Running") if status["processing"] else
-                               light(RED, "Not responding"))
+        self.eng_label.setText(light(theme.CYAN.name(), "Running") if status["processing"] else
+                               light(theme.RED.name(), "Not responding"))
         self.show_status_note(note)
         self.eng_btn.setText("Restart engine")
 
     def update_profile(self, name, profile, has_in):
+        self._last_profile = (name, profile, has_in)
         self._card_name = name
         if not name:
-            self.profile.setText(light(OFF, "Not in PipeWire"))
+            self.profile.setText(light(theme.MUTED, "Not in PipeWire"))
             self.recording.setText("—")
             self.pro_btn.setVisible(False)
             return
         self.profile.setText(html.escape(profile or "—"))
-        self.recording.setText(light(CYAN, "All inputs") if has_in else
-                               light(OFF, "No inputs (monitoring still works)"))
+        self.recording.setText(light(theme.CYAN.name(), "All inputs") if has_in else
+                               light(theme.MUTED, "No inputs (monitoring still works)"))
         self.pro_btn.setVisible(not has_in)

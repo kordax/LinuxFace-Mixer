@@ -1,0 +1,81 @@
+.TH LINUXFACE-MIXER 1 "December 2026" "LinuxFace Mixer 0.5.0" "User Commands"
+.SH NAME
+linuxface\-mixer \- hardware DSP mixer and routing console for RME audio interfaces
+.SH SYNOPSIS
+.B linuxface\-mixer
+.RB [ \-\-device
+.IR KEY ]
+.RB [ \-\-background ]
+.RB [ \-\-show ]
+.RB [ \-\-dim ]
+.RB [ \-\-mute\-main ]
+.RB [ \-\-recall
+.IR N ]
+.SH DESCRIPTION
+.B LinuxFace Mixer
+(fork of Openface Mixer by Thomas Nelson, MIT license,
+https://github.com/thomas\-nelson23/Openface\-Mixer) is a TotalMix-style
+hardware DSP mixer and routing console for RME audio interfaces on Linux.
+It controls the interface's onboard DSP matrix, preamp settings, Room EQ,
+effects, Control Room monitoring, and PipeWire Desktop Audio endpoints by
+communicating with
+.BR openface\-mixer\-engine (1)
+over shared memory.
+.PP
+Compatibility symlinks
+.B linuxmix
+and
+.B openface\-mixer
+are installed alongside
+.B linuxface\-mixer
+so existing scripts and desktop shortcuts continue to work.
+.PP
+Project homepage: https://github.com/kordax/LinuxFace\-Mixer
+.SH OPTIONS
+.TP
+.BI \-\-device " KEY"
+Select a specific device backend instead of auto-detecting the connected
+interface.
+Supported keys include
+.BR digiface ,
+.BR ff802 ,
+.BR ufxfw ,
+.BR ff802usb ,
+.BR ucx2 ,
+.BR ufx ,
+.BR ufx2 ,
+.BR ufx3 ,
+.BR ufxplus ,
+.BR ff800 ,
+.BR ff400 ,
+.BR raydat ,
+.BR aio ,
+.BR aiopro ,
+and
+.BR aes .
+.TP
+.B \-\-background
+Start the application minimized in the system tray without opening the main
+window immediately.
+.TP
+.B \-\-show
+Show and raise the main window of an already running instance.
+.TP
+.B \-\-dim
+Toggle Control Room Dim on a running instance.
+.TP
+.B \-\-mute\-main
+Toggle Main output mute on a running instance.
+.TP
+.BI \-\-recall " N"
+Recall snapshot preset slot
+.I N
+(1 through 8) on a running instance.
+.SH FILES
+.TP
+.I ~/.config/openface\-mixer/
+Per-user mixer state, presets, UI preferences, and PipeWire Desktop Audio
+endpoint configuration.
+.SH SEE ALSO
+.BR openface\-mixer\-engine (1),
+.BR systemctl (1)

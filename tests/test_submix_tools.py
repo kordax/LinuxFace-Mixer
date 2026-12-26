@@ -331,7 +331,7 @@ class CueTest(unittest.TestCase):
         g, out = control_room.apply(st, m.compute_matrix(st), m.compute_out_gains(st), cue=3)
         self.assertAlmostEqual(out[0], m.db2lin(cr["dim_db"]))
         self.assertAlmostEqual(g[0 * m.N_SRC + 4], m.db2lin(cr["talkback_dim_db"]))  # dimmed
-        self.assertEqual(g[0 * m.N_SRC + 7], 1.0)                                  # the mic
+        self.assertAlmostEqual(g[0 * m.N_SRC + 7], control_room.TALKBACK_PAN_LAW, places=5)  # constant-power mic
 
     def test_speaker_b_plays_the_cue(self):
         st = m.default_state()

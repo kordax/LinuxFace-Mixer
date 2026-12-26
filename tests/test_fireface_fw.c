@@ -335,7 +335,7 @@ static void check_802_sync(void)
 	s.gain[1][OFM_N_IN + 1] = 0.5f;
 	check("change", be->sync(h, &s, false), 0);
 	check("one write", n_rec, 1);
-	check("the changed crosspoint", rec[0].value, ff802_parity(ff802_mixer_cmd(1, 33, 0x8800)));
+	check("the changed crosspoint", rec[0].value, ff802_parity(ff802_mixer_cmd(1, 33, 0x4000)));
 
 	/* the configuration goes out once the GUI has one, and again only when it changes */
 	n_rec = 0;
@@ -426,19 +426,37 @@ int main(void)
 {
 	fw_bus = (struct fw_bus){ fake_open, fake_transact, fake_generation, fake_now };
 
-	/* mixer gains: 0x9000 = unity, 0xa000 = +6 dB (snd-firewire-ctl-services' range) */
+	/* mixer gains: 0x9000 = unity, 0xa000 = +6 dB, fine steps below -6 dB */
 	check("gain 0", ff802_encode_gain(0.0f), 0);
+	check("gain neg", ff802_encode_gain(-1.0f), 0);
+	check("gain nan", ff802_encode_gain(NAN), 0);
+	check("gain -inf", ff802_encode_gain(-INFINITY), 0);
+	check("gain +inf", ff802_encode_gain(INFINITY), 0xa000);
+	check("gain huge", ff802_encode_gain(1e30f), 0xa000);
 	check("gain unity", ff802_encode_gain(1.0f), 0x9000);
 	check("gain +6 dB", ff802_encode_gain(2.0f), 0xa000);
 	check("gain clamp", ff802_encode_gain(4.0f), 0xa000);
-	check("gain -6 dB", ff802_encode_gain(0.5f), 0x8800);
+	check("gain -6 dB fine", ff802_encode_gain(0.5f), 0x4000);
+	check("gain -12 dB fine", ff802_encode_gain(0.25f), 0x2000);
+	check("gain -40 dB fine", ff802_encode_gain(0.01f), 328);
+	check("gain tiny floor", ff802_encode_gain(1e-20f), 1);
 
 	/* output volume in 0.1 dB, -65..+6 */
 	check("vol unity", ff802_out_vol(1.0f), 0);
 	check("vol -6 dB", ff802_out_vol(0.5f), -60);
 	check("vol muted", ff802_out_vol(0.0f), -650);
+	check("vol nan", ff802_out_vol(NAN), -650);
+	check("vol -inf", ff802_out_vol(-INFINITY), -650);
+	check("vol +inf", ff802_out_vol(INFINITY), 60);
+	check("vol huge", ff802_out_vol(1e30f), 60);
 	check("vol floor", ff802_out_vol(1e-6f), -650);
 	check("vol max", ff802_out_vol(4.0f), 60);
+
+	/* former gains: +Inf/NaN/-Inf clamping */
+	check("former gain +inf", former_encode_gain(INFINITY), 0x10000);
+	check("former gain -inf", former_encode_gain(-INFINITY), 0);
+	check("former gain nan", former_encode_gain(NAN), 0);
+	check("former gain huge", former_encode_gain(1e30f), 0x10000);
 
 	/* commands, parity bit 31 makes the number of set bits odd */
 	check("mixer play 1 -> AN 1", ff802_mixer_cmd(0, 32, 0x9000), 0x40209000);

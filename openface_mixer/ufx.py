@@ -183,7 +183,6 @@ def usb_commands(settings, st=None):
         ff802.reg_cmd(0x3D41, settings["opt2_out"]),
         ff802.reg_cmd(0x3D42, settings["aes_pro"]),
         ff802.reg_cmd(0x3D46, settings["opt1_out"]),
-        ff802.reg_cmd(0x3F99, 0x0812),
     ))
     return cmds + fxmod.commands(settings["fx"], FX, st, usb=True)
 

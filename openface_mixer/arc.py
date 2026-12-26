@@ -20,7 +20,10 @@ from .control_room import ENCODER_TARGETS, control_room, encoder_target, is_whee
 from .model import N_GROUPS, N_SLOTS, any_solo
 
 CARDS = Path("/proc/asound/cards")
-CARD_NAME = re.compile(r"\bARC\b", re.I)
+SYS_SOUND = Path("/sys/class/sound")
+ARC_USB_VENDOR = "2a39"
+ARC_USB_PRODUCT = "0101"
+CARD_NAME = re.compile(r"\bRME\s+ARC\b|\bARC\s+USB\b", re.I)
 
 # What a key can do, in the groups the keys window shows them in: (heading, [(action, name)]).
 # Every key can do any of them. The action is what ui.json keeps, so an action's name here may
@@ -132,18 +135,59 @@ def assignment(keys):
             for k, default in zip(keys + [None] * N_KEYS, DEFAULT_KEYS)]
 
 
-def find_port(cards_text=None):
-    """Path of the ARC's rawmidi device, or None."""
+def _check_arc_usb_card(card_num, sys_sound=None):
+    """Check /sys/class/sound/cardN/device (and up to 3 parent dirs) for USB VID:PID 2a39:0101.
+    Returns True if it matches, False if USB IDs are present and do not match, or None if no
+    USB ID files are found (so callers may fall back to card name matching)."""
+    base = (sys_sound or SYS_SOUND) / f"card{card_num}" / "device"
+    if not base.exists():
+        return None
+    try:
+        cur = base.resolve()
+    except OSError:
+        return None
+    for _ in range(4):
+        vid_file = cur / "idVendor"
+        pid_file = cur / "idProduct"
+        if vid_file.is_file() and pid_file.is_file():
+            try:
+                vid = vid_file.read_text().strip().lower()
+                pid = pid_file.read_text().strip().lower()
+                return vid == ARC_USB_VENDOR and pid == ARC_USB_PRODUCT
+            except OSError:
+                return None
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return None
+
+
+def find_port(cards_text=None, sys_sound=None):
+    """Path of the ARC's rawmidi device, or None. Matches USB VID:PID 2a39:0101 via sysfs
+    first, falling back to strict RME ARC / ARC USB card name matching."""
+    use_sysfs = (cards_text is None) or (sys_sound is not None) or (SYS_SOUND != Path("/sys/class/sound"))
     if cards_text is None:
         try:
             cards_text = CARDS.read_text()
         except OSError:
             return None
+    cards = []
     for line in cards_text.splitlines():
         m = re.match(r"\s*(\d+)\s+\[(.*?)\s*\]:\s*(.*)", line)
-        if m and (CARD_NAME.search(m.group(2)) or CARD_NAME.search(m.group(3))):
-            return f"/dev/snd/midiC{m.group(1)}D0"
-    return None
+        if m:
+            cards.append((m.group(1), m.group(2), m.group(3)))
+    fallback = None
+    for card_num, short_name, long_name in cards:
+        if use_sysfs:
+            usb_match = _check_arc_usb_card(card_num, sys_sound)
+            if usb_match is True:
+                return f"/dev/snd/midiC{card_num}D0"
+            if usb_match is False:
+                continue
+        if fallback is None and (CARD_NAME.search(short_name) or CARD_NAME.search(long_name)):
+            fallback = f"/dev/snd/midiC{card_num}D0"
+    return fallback
 
 
 def decode(msg):
@@ -206,15 +250,18 @@ def step_slot(filled, active, step):
 class MidiParser:
     """Splits a raw MIDI byte stream into complete messages (tuples of ints).
 
-    Handles running status, SysEx (F0..F7) and real-time bytes interleaved anywhere.
+    Handles running status, SysEx (F0..F7, capped at MAX_SYSEX bytes) and real-time bytes
+    interleaved anywhere.
     """
     DATA_LEN = {0x80: 2, 0x90: 2, 0xA0: 2, 0xB0: 2, 0xC0: 1, 0xD0: 1, 0xE0: 2}
     SYS_LEN = {0xF1: 1, 0xF2: 2, 0xF3: 1, 0xF6: 0}
+    MAX_SYSEX = 1024
 
     def __init__(self):
         self.status = None
         self.buf = []
         self.sysex = None
+        self._sysex_overflow = False
 
     def feed(self, data):
         out = []
@@ -224,18 +271,25 @@ class MidiParser:
                     out.append((b,))
                 continue
             if b == 0xF0:
-                self.sysex, self.status = [b], None
+                self.sysex, self._sysex_overflow, self.status = [b], False, None
                 continue
             if b == 0xF7:
-                if self.sysex is not None:
+                if self.sysex is not None and not self._sysex_overflow:
                     out.append(tuple(self.sysex + [b]))
                 self.sysex = None
+                self._sysex_overflow = False
                 continue
             if self.sysex is not None:
                 if b < 0x80:
-                    self.sysex.append(b)
+                    if not self._sysex_overflow:
+                        if len(self.sysex) >= self.MAX_SYSEX - 1:
+                            self._sysex_overflow = True
+                            self.sysex = []
+                        else:
+                            self.sysex.append(b)
                     continue
                 self.sysex = None               # unterminated SysEx: drop it
+                self._sysex_overflow = False
             if b >= 0x80:
                 self.status, self.buf = b, []
                 if b in self.SYS_LEN and self.SYS_LEN[b] == 0:
@@ -261,6 +315,7 @@ class ArcPort:
         self.path = path
         self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
         self.parser = MidiParser()
+        self._leds = [None] * N_KEYS
 
     def fileno(self):
         return self.fd
@@ -278,12 +333,31 @@ class ArcPort:
         return msgs
 
     def write(self, data):
+        """Write raw MIDI bytes. Returns True only when all bytes were written; False when the
+        non-blocking buffer is full or the device was unplugged so callers can retry."""
+        raw = bytes(data)
         try:
-            os.write(self.fd, bytes(data))
+            return os.write(self.fd, raw) == len(raw)
         except OSError:
-            pass    # its buffer is full, or it was just unplugged: read() notices that
+            return False    # its buffer is full, or it was just unplugged: read() notices that
+
+    def set_leds(self, lit):
+        """Send changed LED states, caching each key only after write() confirms success so
+        failed non-blocking writes retry cleanly on the next update."""
+        ok = True
+        for i, on in enumerate(lit):
+            if i >= N_KEYS:
+                break
+            on = bool(on)
+            if self._leds[i] != on:
+                if self.write(led_message(i, on)):
+                    self._leds[i] = on
+                else:
+                    ok = False
+        return ok
 
     def close(self):
         if self.fd is not None:
             os.close(self.fd)
             self.fd = None
+        self._leds = [None] * N_KEYS

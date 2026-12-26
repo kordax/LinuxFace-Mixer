@@ -4,7 +4,7 @@ import json
 import unittest
 from unittest import mock
 
-from openface_mixer import config, tray
+from openface_mixer import APP_NAME, config, tray
 from tests.test_controls import QApplication, WindowCase
 
 RUNNING = {"processing": True, "rate": 48000, "hw": "active"}
@@ -24,9 +24,9 @@ class ModeTest(unittest.TestCase):
 
     def test_a_damaged_setting_is_the_default(self):
         for bad in (None, 7, "sometimes", ["always"], {"a": 1}):
-            self.assertEqual(tray.mode(bad), "background")
+            self.assertEqual(tray.mode(bad), "always")
         self.assertTrue(tray.wanted(["always"], background=True))
-        self.assertFalse(tray.wanted(["always"], background=False))
+        self.assertTrue(tray.wanted(["always"], background=False))
 
 
 class MenuTest(unittest.TestCase):
@@ -38,14 +38,20 @@ class MenuTest(unittest.TestCase):
 
     def test_entries(self):
         self.assertEqual([(it.kind, it.text) for it in self.menu()], [
-            ("action", "Show mixer"), ("separator", ""), ("check", "Dim"),
-            ("check", "Mute main out"), ("menu", "Presets"), ("separator", ""),
-            ("action", "Quit Openface Mixer")])
+            ("action", "Show mixer"), ("action", "Mini-Mixer"), ("separator", ""),
+            ("check", "Dim"), ("check", "Mono"), ("check", "Speaker B"),
+            ("check", "Mute main out"), ("action", "Recall main"),
+            ("menu", "Presets"), ("separator", ""),
+            ("action", f"Quit {APP_NAME}")])
         items = by_text(self.menu())
         self.assertEqual(items["Show mixer"].command, ("show", None))
+        self.assertEqual(items["Mini-Mixer"].command, ("mini-mixer", None))
         self.assertEqual(items["Dim"].command, ("dim", None))
+        self.assertEqual(items["Mono"].command, ("mono", None))
+        self.assertEqual(items["Speaker B"].command, ("speaker-b", None))
         self.assertEqual(items["Mute main out"].command, ("mute-main", None))
-        self.assertEqual(items["Quit Openface Mixer"].command, ("quit", None))
+        self.assertEqual(items["Recall main"].command, ("recall-main", None))
+        self.assertEqual(items[f"Quit {APP_NAME}"].command, ("quit", None))
         self.assertEqual(self.menu(window_shown=True)[0][1:3], (("hide", None), "Hide mixer"))
 
     def test_switches_show_the_state(self):
@@ -83,16 +89,16 @@ class IconStateTest(unittest.TestCase):
 
     def test_tooltip(self):
         self.assertEqual(tray.tooltip("RME Digiface USB", RUNNING, "Active", False, False),
-                         "Openface Mixer — Digiface USB\n48 kHz · Hardware mixer: Active")
+                         f"{APP_NAME} - Digiface USB\n48 kHz · Hardware mixer: Active")
         self.assertEqual(tray.tooltip("RME Fireface 802", {**RUNNING, "rate": 44100}, "Active",
                                       True, True),
-                         "Openface Mixer — Fireface 802\n44.1 kHz · Hardware mixer: Active\n"
+                         f"{APP_NAME} - Fireface 802\n44.1 kHz · Hardware mixer: Active\n"
                          "Main out muted, Dim on")
         self.assertEqual(tray.tooltip("RME Digiface USB", None, "", True, False),
-                         "Openface Mixer — Digiface USB\nEngine stopped\nDim on")
+                         f"{APP_NAME} - Digiface USB\nEngine stopped\nDim on")
         self.assertEqual(tray.tooltip("RME Digiface USB", {**RUNNING, "hw": "no-device"},
                                       "Not found", False, False),
-                         "Openface Mixer — Digiface USB\nHardware mixer: Not found")
+                         f"{APP_NAME} - Digiface USB\nHardware mixer: Not found")
         self.assertIn("Engine not responding",
                       tray.tooltip("RME Digiface USB", {**RUNNING, "processing": False}, "Active",
                                    False, False))
@@ -129,7 +135,7 @@ class TrayWindowTest(WindowCase):
 
     def setUp(self):
         StubTray.available = True
-        self.addCleanup(self.set_mode, "background")
+        self.addCleanup(self.set_mode, "always")
         self.addCleanup(self.w.show)
         self.addCleanup(setattr, self.w, "background", False)
 
@@ -141,11 +147,11 @@ class TrayWindowTest(WindowCase):
     def actions(self, menu=None):
         return {a.text(): a for a in (menu or self.w.tray.menu).actions() if a.text()}
 
-    def test_background_mode_by_default(self):
+    def test_always_mode_by_default(self):
         w = self.w
-        self.assertFalse(w.tray.visible())          # a window opened by hand: no icon
-        self.assertFalse(w.hides_on_close())
-        self.assertTrue(QApplication.quitOnLastWindowClosed())
+        self.assertTrue(w.tray.visible() and w.tray.icon.shown)   # always in tray by default
+        self.assertTrue(w.hides_on_close())
+        self.assertFalse(QApplication.quitOnLastWindowClosed())
         w.background = True                         # started at login
         w.tray.apply()
         self.assertTrue(w.tray.visible() and w.tray.icon.shown)
@@ -160,17 +166,20 @@ class TrayWindowTest(WindowCase):
         self.settle()
         self.assertFalse(w.isVisible())             # hidden, the app runs on
         self.assertEqual(list(self.actions())[0], "Show mixer")
-        w.tray.icon.activated.emit(QSystemTrayIcon.Trigger)     # left click
+        w.tray.icon.activated.emit(QSystemTrayIcon.Trigger)     # left click opens Mini-Mixer
+        self.settle()
+        self.assertTrue(w.mini_mixer.isVisible())
+        w.tray.icon.activated.emit(QSystemTrayIcon.Trigger)     # second click hides Mini-Mixer
+        self.settle()
+        self.assertFalse(w.mini_mixer.isVisible())
+        w.tray.icon.activated.emit(QSystemTrayIcon.DoubleClick) # double click opens full window
         self.settle()
         self.assertTrue(w.isVisible())
         w.tray.menu.aboutToShow.emit()
         self.assertEqual(list(self.actions())[0], "Hide mixer")
-        w.tray.icon.activated.emit(QSystemTrayIcon.Trigger)
+        w.tray.icon.activated.emit(QSystemTrayIcon.MiddleClick) # does nothing
         self.settle()
-        self.assertFalse(w.isVisible())
-        w.tray.icon.activated.emit(QSystemTrayIcon.MiddleClick)  # does nothing
-        self.settle()
-        self.assertFalse(w.isVisible())
+        self.assertTrue(w.isVisible())
 
     def test_menu_acts_and_the_icon_follows(self):
         from openface_mixer import control_room
@@ -213,7 +222,7 @@ class TrayWindowTest(WindowCase):
         w = self.w
         self.set_mode("always")
         with mock.patch.object(QApplication, "quit") as quit_:
-            self.actions()["Quit Openface Mixer"].trigger()
+            self.actions()[f"Quit {APP_NAME}"].trigger()
         self.addCleanup(setattr, w, "_quitting", False)
         quit_.assert_called_once_with()
         self.assertFalse(w.isVisible())             # closed for real, not hidden
@@ -255,17 +264,51 @@ class TrayWindowTest(WindowCase):
         w = self.w
         box = w.remote_panel.tray_mode
         self.assertEqual([box.itemText(i) for i in range(box.count())],
-                         ["In background mode", "Always", "Never"])
-        self.assertEqual(box.currentData(), "background")
+                         ["Always", "In background mode", "Never"])
+        self.assertEqual(box.currentData(), "always")
         w.settings.reveal(box)
         self.assertEqual(w.settings.current_tab(), "view")
         self.settle()
         self.wheel(box, 0, -120)                    # scrolling the settings past it
-        self.assertEqual(box.currentData(), "background")
+        self.assertEqual(box.currentData(), "always")
         box.setCurrentIndex(1)
         box.activated.emit(1)
-        self.assertEqual(json.loads(config.UI_FILE.read_text())["tray"], "always")
-        self.assertTrue(w.tray.visible())
+        self.assertEqual(json.loads(config.UI_FILE.read_text())["tray"], "background")
+        self.assertFalse(w.tray.visible())
+
+    def test_refresh_caches_tray_view_and_skips_unchanged_rebuilds(self):
+        w = self.w
+        self.set_mode("always")
+        w.tray.refresh()
+        with mock.patch.object(w.tray, "_fill", wraps=w.tray._fill) as fill_spy, \
+                mock.patch.object(w.tray.icon, "setToolTip",
+                                  wraps=w.tray.icon.setToolTip) as tip_spy:
+            w.tray.refresh()
+            w.tray.refresh()
+            fill_spy.assert_not_called()
+            tip_spy.assert_not_called()
+
+    def test_remove_updates_quit_on_last_window_closed(self):
+        w = self.w
+        self.set_mode("always")
+        self.assertFalse(QApplication.quitOnLastWindowClosed())
+        w.tray.remove()
+        self.assertFalse(w.tray.visible())
+        self.assertTrue(QApplication.quitOnLastWindowClosed())
+
+    def test_icon_prefers_linuxface_mixer_svg_with_fallback(self):
+        import tempfile
+        from pathlib import Path
+        from openface_mixer import tray_icon
+        with tempfile.TemporaryDirectory() as tmp:
+            preferred = Path(tmp) / "linuxface-mixer.svg"
+            fallback = Path(tmp) / "openface-mixer.svg"
+            fallback.write_text("<svg/>")
+            with mock.patch.object(tray_icon, "APP_ICON", preferred), \
+                    mock.patch.object(tray_icon, "FALLBACK_ICON", fallback):
+                self.assertEqual(tray_icon.app_icon_path(), fallback)
+                preferred.write_text("<svg/>")
+                self.assertEqual(tray_icon.app_icon_path(), preferred)
 
 
 if __name__ == "__main__":

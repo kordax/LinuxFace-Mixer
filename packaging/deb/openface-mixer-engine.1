@@ -1,0 +1,80 @@
+.TH OPENFACE-MIXER-ENGINE 1 "December 2026" "LinuxFace Mixer 0.5.0" "User Commands"
+.SH NAME
+openface\-mixer\-engine \- hardware DSP mixer daemon for LinuxFace Mixer and RME audio interfaces
+.SH SYNOPSIS
+.B openface\-mixer\-engine
+.RB [ \-\-device
+.IR KEY ]
+.RB [ \-\-no\-sink ]
+.RB [ \-\-no\-autolink ]
+.SH DESCRIPTION
+.B openface\-mixer\-engine
+keeps an RME audio interface's onboard DSP mixer synchronized with the
+.BR linuxface\-mixer (1)
+GUI (fork of Openface Mixer by Thomas Nelson, MIT license,
+https://github.com/thomas\-nelson23/Openface\-Mixer) through shared memory in
+.IR /dev/shm .
+It applies gain matrix, output fader, and hardware settings updates at low
+latency, returns hardware peak/RMS level meters while a GUI is watching, and
+manages virtual PipeWire Desktop Audio sinks and sources configured for the
+interface.
+.PP
+Compatibility symlinks
+.B linuxface\-mixer\-engine
+and
+.B linuxmix\-engine
+point to
+.BR openface\-mixer\-engine .
+Only one engine instance runs per device key; starting a second instance for
+the same device exits immediately with status 3.
+.SH OPTIONS
+.TP
+.BI \-\-device " KEY"
+Run the engine for a specific RME interface backend.
+Supported keys:
+.B digiface
+(default),
+.BR ff802 ,
+.BR ufxfw ,
+.BR ff802usb ,
+.BR ucx2 ,
+.BR ufx ,
+.BR ufx2 ,
+.BR ufx3 ,
+.BR ufxplus ,
+.BR ff800 ,
+.BR ff400 ,
+.BR raydat ,
+.BR aio ,
+.BR aiopro ,
+and
+.BR aes .
+.TP
+.B \-\-no\-sink
+Do not create virtual PipeWire Desktop Audio sinks or sources.
+.TP
+.B \-\-no\-autolink
+Do not automatically link virtual PipeWire nodes to hardware interface ports
+(primarily used for testing).
+.SH EXIT STATUS
+.TP
+.B 0
+Clean shutdown on SIGINT or SIGTERM.
+.TP
+.B 3
+Another engine instance already holds the lock for the selected device.
+The installed systemd user units set
+.B RestartPreventExitStatus=3
+so systemd does not restart duplicate instances.
+.SH SYSTEMD USER UNITS
+.TP
+.I openface\-mixer\-engine.service
+Default user service for the Digiface USB backend.
+.TP
+.I openface\-mixer\-engine@.service
+Template user service parameterized by device key, for example
+.BR openface\-mixer\-engine@ucx2.service .
+.SH SEE ALSO
+.BR linuxface\-mixer (1),
+.BR systemctl (1),
+.BR pipewire (1)

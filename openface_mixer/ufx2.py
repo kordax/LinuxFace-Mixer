@@ -185,7 +185,6 @@ def usb_commands(settings, st=None):
         ff802.reg_cmd(0x3079, settings["opt1_out"]),
         ff802.reg_cmd(0x307A, settings["opt2_out"]),
         ff802.reg_cmd(0x307B, settings["aes_pro"]),
-        ff802.reg_cmd(0x3E03, 0x234A),
     ))
     return cmds
 

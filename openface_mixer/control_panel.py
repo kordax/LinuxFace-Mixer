@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox, QGridLayout, QLabel, QMenu, QPushButton,
 )
 
-from . import arc
+from . import arc, theme
 from .arc_keys_dialog import ArcKeysDialog
 from .control_room import MAX_PHONES, NO_PAIR, control_room, has_speaker_b
 from .model import FADER_MAX_DB, FADER_MIN_DB, NEG_INF, parse_db
@@ -35,8 +35,20 @@ class ArcLink(QObject):
         self.notifier = None
         self.status = ""
         self._leds = [None] * arc.N_KEYS
-        QTimer(self, interval=2000, timeout=self.try_open).start()
+        self._polling = True
+        self._timer = QTimer(self, interval=2000, timeout=self.try_open)
+        self._timer.start()
         QTimer.singleShot(0, self.try_open)
+
+    def set_polling(self, enabled):
+        """Enable or suspend hotplug polling of /proc/asound/cards while disconnected."""
+        self._polling = bool(enabled)
+        if not self._polling:
+            self._timer.stop()
+        elif self.port is None:
+            self.try_open()
+            if self.port is None and self._polling:
+                self._timer.start()
 
     def _set_status(self, s):
         if s != self.status:
@@ -45,6 +57,7 @@ class ArcLink(QObject):
 
     def try_open(self):
         if self.port is not None:
+            self._timer.stop()
             return
         path = arc.find_port()
         if path is None:
@@ -58,12 +71,16 @@ class ArcLink(QObject):
         except OSError:
             self._set_status("busy")
             return
+        self._timer.stop()
         self.notifier = QSocketNotifier(self.port.fileno(), QSocketNotifier.Read, self)
         self.notifier.activated.connect(self._readable)
         self._leds = [None] * arc.N_KEYS
         self._set_status("connected")
 
-    def disconnect_port(self):
+    def disconnect_port(self, restart_poll=False):
+        if not restart_poll:
+            self._polling = False
+            self._timer.stop()
         if self.notifier is not None:
             self.notifier.setEnabled(False)
             self.notifier.deleteLater()
@@ -71,12 +88,14 @@ class ArcLink(QObject):
         if self.port is not None:
             self.port.close()
             self.port = None
+        if restart_poll and self._polling:
+            self._timer.start()
 
     def _readable(self):
         try:
             msgs = self.port.read()
         except OSError:
-            self.disconnect_port()
+            self.disconnect_port(restart_poll=self._polling)
             self._set_status("absent")
             return
         for msg in msgs:
@@ -89,13 +108,18 @@ class ArcLink(QObject):
                 self.encoder.emit(ev[1])
 
     def set_leds(self, lit):
-        """lit: one bool per key. Only changed LEDs are sent."""
+        """lit: one bool per key. Only changed LEDs are sent, retrying failed writes."""
         if self.port is None:
             return
+        if hasattr(self.port, "set_leds"):
+            self.port.set_leds(lit)
+            return
         for i, on in enumerate(lit):
+            if i >= len(self._leds):
+                break
             if self._leds[i] != on:
-                self._leds[i] = on
-                self.port.write(arc.led_message(i, on))
+                if self.port.write(arc.led_message(i, on)) is not False:
+                    self._leds[i] = on
 
 
 class Amount(QDoubleSpinBox):
@@ -149,13 +173,23 @@ class ControlRoomPanel(Section):
     changed = Signal()
     recall = Signal()
     arc_keys_changed = Signal(list)
-    STATUS = {
-        "connected": "<span style='color:#2ad4ff'>●</span> ARC USB connected",
-        "absent": "<span style='color:#6f8a94'>●</span> ARC USB not connected",
-        "no-access": "<span style='color:#ff2a4f'>●</span> No permission to open the ARC USB "
+    STATUS_TEXT = {
+        "connected": "ARC USB connected",
+        "absent": "ARC USB not connected",
+        "no-access": "No permission to open the ARC USB "
                      "(add yourself to the <tt>audio</tt> group)",
-        "busy": "<span style='color:#ff2a4f'>●</span> ARC USB is in use by another program",
+        "busy": "ARC USB is in use by another program",
     }
+
+    @classmethod
+    def status_html(cls, s):
+        if s == "connected":
+            return f"<span style='color:{theme.CYAN.name()}'>●</span> {cls.STATUS_TEXT[s]}"
+        if s == "absent":
+            return f"<span style='color:{theme.MUTED}'>●</span> {cls.STATUS_TEXT[s]}"
+        if s in ("no-access", "busy"):
+            return f"<span style='color:{theme.RED.name()}'>●</span> {cls.STATUS_TEXT[s]}"
+        return s
     # (key in the control room, label, kind of control), in the order they are shown
     ROWS = (("main", "Main Out", "one"), ("main_b", "Speaker B", "one"),
             ("phones", "Phones", "several"), ("dim_db", "Dim", "db"),
@@ -204,7 +238,8 @@ class ControlRoomPanel(Section):
             g.addWidget(w, r, 1, 1, 2)
         # the ARC USB beside the assignments: its status, and its keys in two columns
         g.setColumnMinimumWidth(3, px(28))
-        self.arc_label = QLabel(self.STATUS["absent"])
+        self._arc_status = "absent"
+        self.arc_label = QLabel(self.status_html("absent"))
         self.arc_label.setObjectName("hint")
         self.arc_label.setWordWrap(True)
         g.addWidget(self.arc_label, 0, 4, 1, 3)
@@ -251,6 +286,7 @@ class ControlRoomPanel(Section):
             i = c.findData(cr[key])
             if i >= 0:
                 c.setCurrentIndex(i)
+        self._sync_assignment_options(cr)
         for key, spin in self.amounts.items():
             spin.setValue(cr[key])
         names = dict((idx, label) for label, idx in self.pairs)
@@ -261,9 +297,27 @@ class ControlRoomPanel(Section):
             c.setItemText(0, names[chosen[0]] + more if chosen else "None")
         self._updating = False
 
+    def _sync_assignment_options(self, cr):
+        """Disable conflicting pairs in Main Out and Speaker B combos to prevent overlap."""
+        phones = set(cr["phones"])
+        taken = {
+            "main": ({cr["main_b"]} | phones) - {NO_PAIR, cr["main"]},
+            "main_b": ({cr["main"]} | phones) - {NO_PAIR, cr["main_b"]},
+        }
+        for key, blocked in taken.items():
+            combo = self.combos[key]
+            model = combo.model()
+            if not hasattr(model, "item"):
+                continue
+            for row in range(combo.count()):
+                item = model.item(row)
+                if item is not None:
+                    item.setEnabled(combo.itemData(row) not in blocked)
+
     def fill_menu(self, key, menu):
         """The menu of a "several" row: every output pair, ticked if it is chosen. The Phones
-        can't be unticked under "Talkback to", and no more than MAX_PHONES can be Phones."""
+        can't be unticked under "Talkback to", no more than MAX_PHONES can be Phones, and
+        Main Out / Speaker B cannot also be assigned as Phones."""
         cr = control_room(self.st)
         menu.clear()
         if key == "phones":
@@ -273,16 +327,28 @@ class ControlRoomPanel(Section):
             a.triggered.connect(lambda: self._set("phones", []))
             menu.addSeparator()
         full = key == "phones" and len(cr[key]) >= MAX_PHONES
+        taken = ({p for p in (cr["main"], cr["main_b"]) if p != NO_PAIR}
+                 if key == "phones" else set())
         for label, idx in self.pairs:
             a = menu.addAction(label)
             a.setCheckable(True)
             a.setChecked(idx in cr[key] or idx in cr["phones"])
-            a.setEnabled(idx in cr[key] or not (full or idx in cr["phones"]))
+            if key == "phones":
+                a.setEnabled(idx in cr["phones"] or not (full or idx in taken))
+            else:
+                a.setEnabled(idx in cr[key] or not (full or idx in cr["phones"]))
             a.triggered.connect(lambda on, p=idx: self._set(     # in the order they are ticked
                 key, [q for q in cr[key] if q != p] + [p] * on))
 
     def set_arc_status(self, s):
-        self.arc_label.setText(self.STATUS.get(s, s))
+        self._arc_status = s
+        self.arc_label.setText(self.status_html(s))
+
+    def refresh_theme(self):
+        self.set_arc_status(self._arc_status)
+        if self.arc_dialog is not None and hasattr(self.arc_dialog, "refresh_theme"):
+            self.arc_dialog.refresh_theme()
+        self.update()
 
     def show_arc_keys(self):
         if self.arc_dialog is None:
@@ -334,7 +400,17 @@ class ControlRoomPanel(Section):
         val = self.combos[key].currentData()
         if val is not None:
             cr = control_room(self.st)
+            if key == "main" and val != NO_PAIR and val in ({cr["main_b"]} | set(cr["phones"])):
+                self.refresh()
+                return
+            if key == "main_b" and val != NO_PAIR and val in ({cr["main"]} | set(cr["phones"])):
+                self.refresh()
+                return
             cr[key] = val
+            if cr["main"] == NO_PAIR:
+                cr["dim"] = False
+                cr["mono"] = False
+                cr["ext_in"] = False
             if not has_speaker_b(self.st):
                 cr["speaker_b"] = False
             self.changed.emit()

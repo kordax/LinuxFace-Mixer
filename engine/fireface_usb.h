@@ -47,10 +47,16 @@
 
 #include "shm_layout.h"
 
-#define FF802USB_MSG_LEN     12                 /* one register write */
-#define FF802USB_REG_SERIAL  0x3f00             /* host keep-alive, cycling 0-15 */
-#define FF802USB_STATUS_VALID 0x80000000u       /* dev_status: rate (8-15) and clock (0-7) known */
-#define FFUSB_REPLY_TIMEOUT_MS 3000             /* levels stopped for this long: reopen */
+#define FF802USB_MSG_LEN         12                 /* one register write */
+#define FF802USB_BATCH_MAX       16                 /* max register words per SysEx frame */
+#define FF802USB_BATCH_LEN(n)    (7u + 5u * (size_t)(n))
+#define FF802USB_REG_SERIAL      0x3f00             /* host keep-alive, cycling 0-15 */
+#define FF802USB_REG_DSP_LOAD    0x3080             /* UCX II DSP status: (dsp_vers << 8) | dsp_load */
+#define FF802USB_REG_SYNC_STATUS 0x3081             /* UCX II global sync status */
+#define FF802USB_STATUS_VALID    0x80000000u        /* dev_status: rate (8-15) and clock (0-7) known */
+#define FFUSB_REPLY_TIMEOUT_MS   3000               /* levels stopped for this long: reopen */
+
+struct ff802usb;
 
 /* One interface. */
 struct ffusb_model {
@@ -65,6 +71,8 @@ struct ffusb_model {
 	uint16_t mixer_in_base, mixer_play_base, mixer_stride;
 	bool mixer_v2;         /* UFX II/III/+: signed dB/10 plus channel and parameter flags */
 	bool mixer_ufxplus;    /* UFX+: volume parameter uses bit 14 clear */
+	uint16_t cc_mix_reg;   /* CC mix mode register (UCX II: 0x307b = 0 for TotalMix), or 0 */
+	uint16_t out_mute_reg; /* output 1's hardware mute register (UCX II: 0x0502), or 0 */
 };
 extern const struct ffusb_model ff802usb_model, ucx2usb_model, ufxusb_model, ufx2usb_model,
 	ufx3usb_model, ufxplususb_model;
@@ -72,13 +80,22 @@ extern const struct ffusb_model ff802usb_model, ucx2usb_model, ufxusb_model, ufx
 /* Exposed for tests. */
 int ffusb_select_control_port(int control_port, const unsigned int *caps, int n);
 uint32_t ffusb_vol_cmd(const struct ffusb_model *m, int out, int16_t vol);
+uint32_t ffusb_out_mute_cmd(const struct ffusb_model *m, int out, bool muted);
 uint16_t ff802usb_encode_gain(float lin);
 uint32_t ffusb_mix_cmd(const struct ffusb_model *m, int out, int source, float lin);
 /* Writes the SysEx for one register write (FF802USB_MSG_LEN bytes). word: (reg << 16) | value,
  * parity is added here. */
 void ff802usb_reg_msg(uint32_t word, uint8_t msg[FF802USB_MSG_LEN]);
+/* Writes a multi-word SysEx register batch (1..FF802USB_BATCH_MAX words). Returns byte length or 0. */
+size_t ff802usb_reg_batch_msg(const uint32_t *words, size_t n_words, uint8_t *msg, size_t cap);
+/* Sends the keep-alive (0x3f00 with odd parity) followed by the model's register dump request. */
+int ffusb_request_dump(struct ff802usb *f);
+/* Feeds a complete SysEx packet into a backend instance (updates info, shm and sent tracking). */
+int ffusb_feed_sysex(void *h, const uint8_t *msg, size_t len, struct ofm_shm *s);
 /* Sample rate of a rate register value (0 if unknown). */
 uint32_t ff802usb_rate(unsigned int value);
+/* Active sample rate parsed from /proc/asound/cardN/stream0 or hw_params text, or 0. */
+uint32_t ff802usb_proc_rate(const char *text);
 
 /* What the backend learns from the device's SysEx. */
 struct ff802usb_info {
@@ -87,6 +104,7 @@ struct ff802usb_info {
 	int rate;        /* sample rate register, -1 until reported */
 	unsigned int level_packets;
 	unsigned int replies;      /* SysEx messages from the unit, of any kind */
+	struct ff802usb *dev;      /* optional owner for bidirectional readback tracking */
 };
 
 /* The state of an open link: DFU_STATE_NO_REPLY until the unit has sent anything since the port
@@ -103,7 +121,7 @@ int ff802usb_handle_sysex(const uint8_t *msg, size_t len, struct ff802usb_info *
 
 /* Reassembles SysEx messages that arrive in pieces. */
 struct ff802usb_rx {
-	uint8_t buf[4096];
+	uint8_t buf[16384];
 	size_t len;
 	int in_sysex;
 };
@@ -115,7 +133,6 @@ long ff802usb_proc_avail(const char *text, int sub);
 
 /* How the backends reach the unit's control port. Tests put their own functions here and record
  * what is sent. */
-struct ff802usb;
 struct ffusb_port {
 	/* Sends one SysEx message to the unit. Returns 0 or -errno. */
 	int (*write)(struct ff802usb *f, const uint8_t *msg, size_t len);

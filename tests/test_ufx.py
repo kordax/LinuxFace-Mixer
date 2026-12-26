@@ -139,8 +139,9 @@ class SettingsTest(unittest.TestCase):
         commands = ufx.usb_commands(settings)
         for word in (0x1D060001, 0x080701C2, 0x08080001, 0x3B070001,
                      0x1E080003, 0x3D200004, 0x3D220001, 0x3D400001,
-                     0x3D410001, 0x3D420001, 0x3D460001, 0x3F990812):
+                     0x3D410001, 0x3D420001, 0x3D460001):
             self.assertIn(word, commands, hex(word))
+        self.assertNotIn(0x3F990812, commands)
         self.assertNotIn(0, commands)
 
     def test_ufx_firewire_commands_and_write_only_options(self):
@@ -200,8 +201,9 @@ class SettingsTest(unittest.TestCase):
         for word in (0x05770001, 0x018801C2, 0x01890001, 0x018A0001,
                      0x01BB0001, 0x0B170001, 0x05A80003, 0x30640004,
                      0x30660001, 0x30780001, 0x30790001, 0x307A0001,
-                     0x307B0001, 0x3E03234A):
+                     0x307B0001):
             self.assertIn(word, commands, hex(word))
+        self.assertNotIn(0x3E03234A, commands)
         self.assertLessEqual(len(commands), config.N_DEV_CMD)
         self.assertEqual(commands.count(0), ufx2.N_IN + ufx2.N_OUT + 21)
 

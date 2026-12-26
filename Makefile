@@ -1,10 +1,21 @@
-# Openface Mixer — common developer tasks. Run `make help`.
+# LinuxFace Mixer (fork of Openface Mixer): common developer tasks. Run `make help`.
 CC      ?= cc
 CFLAGS  ?= -O2 -Wall -Wextra -Wno-unused-parameter
-PW_FLAGS = $(shell pkg-config --cflags --libs libpipewire-0.3 libusb-1.0)
+
+ifneq ($(shell $(if $(PKG_CONFIG_PATH),PKG_CONFIG_PATH="$(PKG_CONFIG_PATH)") pkg-config --exists libpipewire-0.3 libusb-1.0 && echo yes),yes)
+  ifneq ($(wildcard $(CURDIR)/artifacts/build-sysroot/pkgconfig),)
+    PKG_CONFIG_PATH ?= $(CURDIR)/artifacts/build-sysroot/pkgconfig
+  endif
+endif
+ifneq ($(PKG_CONFIG_PATH),)
+  export PKG_CONFIG_PATH
+endif
+
+PKG_CONFIG_ENV = $(if $(PKG_CONFIG_PATH),PKG_CONFIG_PATH="$(PKG_CONFIG_PATH)")
+PW_FLAGS = $(shell $(PKG_CONFIG_ENV) pkg-config --cflags --libs libpipewire-0.3 libusb-1.0)
 ENGINE   = engine/openface-mixer-engine
 
-.PHONY: all engine test-routing test-desktop-audio run run-engine test lint install uninstall clean help
+.PHONY: all engine test-routing test-desktop-audio run run-engine test lint install install-local uninstall deb deb-noble clean help
 
 all: engine ## Build everything (just the engine; the GUI is plain Python)
 
@@ -17,7 +28,7 @@ ENGINE_HDR = engine/backend.h engine/digiface_usb.h engine/fireface_fw.h engine/
 	     engine/shm_layout.h
 
 $(ENGINE): $(ENGINE_SRC) $(ENGINE_HDR)
-	$(CC) $(CFLAGS) $(LDFLAGS) -pthread -o $@ $(ENGINE_SRC) $(PW_FLAGS) -lm
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -pthread -o $@ $(ENGINE_SRC) $(PW_FLAGS) -lm
 
 test-routing: ## Test the engine's desktop routing on private PipeWire (needs PipeWire's JACK)
 	CC="$(CC)" python3 tests/run_routing_test.py
@@ -33,19 +44,19 @@ run-engine: engine ## Run the engine in the foreground (stop the systemd service
 
 test: ## Run the unit tests (no audio hardware or display needed)
 	python3 -m unittest discover -s tests -t . -v
-	$(CC) $(CFLAGS) -o tests/test_digiface_usb tests/test_digiface_usb.c engine/digiface_usb.c \
-		engine/backend_digiface.c $(shell pkg-config --cflags libusb-1.0) -lm
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o tests/test_digiface_usb tests/test_digiface_usb.c engine/digiface_usb.c \
+		engine/backend_digiface.c $(shell $(PKG_CONFIG_ENV) pkg-config --cflags libusb-1.0) -lm
 	./tests/test_digiface_usb
-	$(CC) $(CFLAGS) -o tests/test_fireface_fw tests/test_fireface_fw.c engine/fireface_fw.c -lm
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o tests/test_fireface_fw tests/test_fireface_fw.c engine/fireface_fw.c -lm
 	./tests/test_fireface_fw
-	$(CC) $(CFLAGS) -o tests/test_fireface_usb tests/test_fireface_usb.c engine/fireface_usb.c \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o tests/test_fireface_usb tests/test_fireface_usb.c engine/fireface_usb.c \
 		engine/fireface_fw.c -lm
 	./tests/test_fireface_usb
-	$(CC) $(CFLAGS) -o tests/test_hdspe tests/test_hdspe.c engine/hdspe.c -lm
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o tests/test_hdspe tests/test_hdspe.c engine/hdspe.c -lm
 	./tests/test_hdspe
-	$(CC) $(CFLAGS) -o tests/test_matrix_file tests/test_matrix_file.c engine/matrix_file.c -lm
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o tests/test_matrix_file tests/test_matrix_file.c engine/matrix_file.c -lm
 	./tests/test_matrix_file
-	$(CC) $(CFLAGS) -pthread -o tests/test_engine_loop tests/test_engine_loop.c \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -pthread -o tests/test_engine_loop tests/test_engine_loop.c \
 		$(filter-out engine/openface-mixer-engine.c,$(ENGINE_SRC)) $(PW_FLAGS) -lm
 	./tests/test_engine_loop
 
@@ -56,8 +67,17 @@ lint: ## Byte-compile and run pyflakes (syntax errors, unused imports, undefined
 install: ## Install for the current user (~/.local, or PREFIX=...). Packages: DESTDIR=... PREFIX=/usr
 	./scripts/install.sh
 
+install-local: ## Install locally from the current checkout
+	./scripts/install-local.sh
+
 uninstall: ## Remove the user install (keeps saved mixes)
 	./scripts/uninstall.sh
+
+deb: ## Build standard Debian package
+	./packaging/deb/build-deb.sh --mode standard
+
+deb-noble: ## Build Debian package for Ubuntu 24.04 (Noble) with bundled PySide6
+	./packaging/deb/build-deb.sh --mode bundle-pyside6
 
 clean: ## Remove build output
 	rm -f $(ENGINE) tests/test_digiface_usb tests/test_fireface_fw tests/test_fireface_usb tests/test_hdspe \
@@ -65,4 +85,4 @@ clean: ## Remove build output
 	find . -name __pycache__ -prune -exec rm -rf {} +
 
 help: ## Show this help
-	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-11s %s\n", $$1, $$2}'
+	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-18s %s\n", $$1, $$2}'

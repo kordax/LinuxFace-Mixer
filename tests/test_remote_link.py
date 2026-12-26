@@ -103,6 +103,140 @@ class SendToTest(unittest.TestCase):
         self.assertEqual(self.link.target, ("10.0.0.7", 9001))
         self.assertEqual(self.link.sent, {"/1/volume1": 0.5})     # nothing is sent twice
 
+    def test_burst_of_lookups_uses_single_serialized_worker(self):
+        self.answer.clear()
+        self.link.set_target("a.local", 9001)
+        self.wait(lambda: len(self.asked_on) == 1)
+        self.link.set_target("b.local", 9001)
+        self.link.set_target("c.local", 9001)
+        self.link.set_target("desk.local", 9001)
+        self.answer.set()
+        self.wait(lambda: self.link.target == ("10.0.0.7", 9001))
+        self.lookups_over()
+        # All lookups ran on a single worker thread and skipped stale intermediate names
+        self.assertEqual(len(set(self.asked_on)), 1)
+        self.assertEqual(len(self.asked_on), 2)
+
+
+@unittest.skipUnless(QApplication, "PySide6 is not installed")
+class RemoteLinkHardeningTest(unittest.TestCase):
+    def setUp(self):
+        from openface_mixer import osc_remote, remote_link
+        self.qt = QApplication.instance() or QApplication(["test"])
+        self.osc = osc_remote
+        self.rl = remote_link
+
+    def wait(self, done):
+        end = time.monotonic() + 3
+        while not done() and time.monotonic() < end:
+            self.qt.processEvents()
+            time.sleep(0.005)
+        self.assertTrue(done())
+
+    def test_dirty_tracking_skips_idle_snapshot_rebuild(self):
+        calls = [0]
+        state = {"/input/0/mute": 0.0}
+
+        def snap():
+            calls[0] += 1
+            return dict(state)
+
+        link = self.rl.RemoteLink(snap)
+        self.addCleanup(link.deleteLater)
+        link.target = ("127.0.0.1", 9999)
+        link._send = mock.Mock()
+        # Initial publish builds snapshot once
+        link.publish()
+        self.assertEqual(calls[0], 1)
+        # Idle publish calls skip rebuilding snapshot
+        link.publish()
+        link.publish()
+        self.assertEqual(calls[0], 1)
+        # Marking dirty triggers rebuild and diff send
+        state["/input/0/mute"] = 1.0
+        link.mark_dirty()
+        link.publish()
+        self.assertEqual(calls[0], 2)
+        self.assertEqual(link._send.call_count, 2)
+
+    def test_state_version_callback_controls_publish(self):
+        calls = [0]
+        version = [1]
+
+        def snap():
+            calls[0] += 1
+            return {"/input/0/mute": float(version[0])}
+
+        link = self.rl.RemoteLink(snap, state_version=lambda: version[0])
+        self.addCleanup(link.deleteLater)
+        link.target = ("127.0.0.1", 9999)
+        link._send = mock.Mock()
+        link.publish()
+        link.publish()
+        self.assertEqual(calls[0], 1)
+        version[0] = 2
+        link.publish()
+        self.assertEqual(calls[0], 2)
+
+    def test_bundle_datagram_emits_single_batch_and_all_messages(self):
+        link = self.rl.RemoteLink(lambda: {"/status/connection": 1.0})
+        self.addCleanup(link.stop)
+        self.addCleanup(link.deleteLater)
+        self.assertTrue(link.start(0, bind_host="127.0.0.1"))
+        self.assertEqual(link.bind_host, "127.0.0.1")
+        port = link.sock.localPort()
+        events = []
+        link.batch_begin.connect(lambda: events.append("begin"))
+        link.received.connect(lambda addr, args: events.append((addr, args)))
+        link.batch_end.connect(lambda: events.append("end"))
+        msgs = [self.osc.encode_message(f"/mix/in/{i}/0/faderlin", 0.5) for i in range(32)]
+        packet = self.osc.encode_bundles(msgs, max_size=65000)[0]
+        sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(sender.close)
+        sender.sendto(packet, ("127.0.0.1", port))
+        self.wait(lambda: events and events[-1] == "end")
+        self.assertEqual(events[0], "begin")
+        self.assertEqual(events[-1], "end")
+        self.assertEqual(len(events), 34)
+
+    def test_clients_capped_at_16_with_lru_eviction(self):
+        link = self.rl.RemoteLink(dict)
+        self.addCleanup(link.deleteLater)
+        for i in range(16):
+            link._touch_client(("10.0.0.1", 5000 + i))
+        self.assertEqual(len(link.clients), 16)
+        # Touch client 0 so it becomes most recently used; client 1 is now oldest
+        link._touch_client(("10.0.0.1", 5000))
+        link._touch_client(("10.0.0.1", 5016))
+        self.assertEqual(len(link.clients), 16)
+        self.assertIn(("10.0.0.1", 5000), link.clients)
+        self.assertNotIn(("10.0.0.1", 5001), link.clients)
+        self.assertIn(("10.0.0.1", 5016), link.clients)
+
+    def test_sendall_rate_limited_per_client(self):
+        link = self.rl.RemoteLink(lambda: {"/status/connection": 1.0})
+        self.addCleanup(link.deleteLater)
+        link._send = mock.Mock()
+        c1, c2 = ("127.0.0.1", 7001), ("127.0.0.1", 7002)
+        with mock.patch.object(self.rl.time, "monotonic", side_effect=[10.0, 10.2, 10.3, 11.1]):
+            self.assertTrue(link.send_state(("/sendall", []), c1))
+            self.assertFalse(link.send_state(("/sendall", []), c1))
+            self.assertTrue(link.send_state(("/sendall", []), c2))
+            self.assertTrue(link.send_state(("/sendall", []), c1))
+        self.assertEqual(link._send.call_count, 3)
+
+    def test_failed_bind_deletes_socket(self):
+        link = self.rl.RemoteLink(dict)
+        self.addCleanup(link.deleteLater)
+        fake_sock = mock.Mock()
+        fake_sock.bind.return_value = False
+        fake_sock.errorString.return_value = "Address in use"
+        with mock.patch.object(self.rl, "QUdpSocket", return_value=fake_sock):
+            self.assertFalse(link.start(7001, bind_host="127.0.0.1"))
+        fake_sock.deleteLater.assert_called_once()
+        self.assertIsNone(link.sock)
+        self.assertIn("error", link.status)
+
 
 if __name__ == "__main__":
     unittest.main()

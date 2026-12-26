@@ -6,10 +6,10 @@ from collections import namedtuple
 from . import APP_NAME
 
 # The "Tray icon" setting (ui.json, shared by all devices): (value, text in the settings)
-MODES = (("background", "In background mode"), ("always", "Always"), ("never", "Never"))
+MODES = (("always", "Always"), ("background", "In background mode"), ("never", "Never"))
 
 # A menu entry. kind: "action", "check" (ticked when on), "radio" (one of a group), "menu" (its
-# entries in children) or "separator". command: (name, preset slot or None) for
+# entries in children) or "separator". command: (name, argument or None) for
 # MainWindow.command.
 Item = namedtuple("Item", "kind command text checked enabled children",
                   defaults=(False, True, ()))
@@ -32,22 +32,36 @@ def wanted(mode_value, background):
     return m == "always" or (m == "background" and bool(background))
 
 
-def menu(window_shown, dim, main_muted, slot_names, active_slot, main_available=True):
+def menu(window_shown, dim, main_muted, slot_names, active_slot, main_available=True, *,
+         mono=False, speaker_b=False, speaker_b_available=False, status_text=None,
+         themes=(), active_theme=None):
     """The menu, top to bottom. slot_names: a name, or None for an empty slot, per preset slot;
     only the filled ones are listed, the lit one ticked."""
     presets = tuple(Item("radio", ("recall", i), f"{i + 1}  {name}", checked=i == active_slot)
                     for i, name in enumerate(slot_names) if name is not None)
-    return (
+    items = [
         Item("action", ("hide", None) if window_shown else ("show", None),
              "Hide mixer" if window_shown else "Show mixer"),
+        Item("action", ("mini-mixer", None), "Mini-Mixer"),
+    ]
+    if status_text:
+        items.append(Item("action", None, status_text, enabled=False))
+    items.extend([
         SEPARATOR,
         Item("check", ("dim", None), "Dim", checked=bool(dim), enabled=main_available),
+        Item("check", ("mono", None), "Mono", checked=bool(mono), enabled=main_available),
+        Item("check", ("speaker-b", None), "Speaker B", checked=bool(speaker_b),
+             enabled=bool(speaker_b_available)),
         Item("check", ("mute-main", None), "Mute main out", checked=bool(main_muted),
              enabled=main_available),
+        Item("action", ("recall-main", None), "Recall main", enabled=main_available),
         Item("menu", None, "Presets", enabled=bool(presets), children=presets),
+    ])
+    items.extend([
         SEPARATOR,
         Item("action", ("quit", None), f"Quit {APP_NAME}"),
-    )
+    ])
+    return tuple(items)
 
 
 def icon_state(status, dim, main_muted):
@@ -59,7 +73,7 @@ def icon_state(status, dim, main_muted):
     return ON if dim or main_muted else NORMAL
 
 
-def tooltip(dev_name, status, hw_text, dim, main_muted):
+def tooltip(dev_name, status, hw_text, dim, main_muted, dsp_load=None):
     """Device, then the engine or hardware mixer state (hw_text: the Status section's words
     for it), then Dim and the main out mute: the icon's state in words."""
     if status is None:
@@ -70,7 +84,11 @@ def tooltip(dev_name, status, hw_text, dim, main_muted):
         line = f"Hardware mixer: {hw_text}"
         if status["hw"] == "active" and status["rate"]:
             line = f"{status['rate'] / 1000:g} kHz · {line}"
-    lines = [f"{APP_NAME} — {dev_name.replace('RME ', '')}", line]
+    from .model import decode_dsp_load
+    pct, _vers = decode_dsp_load(dsp_load)
+    if pct is not None:
+        line = f"{line} · DSP {pct:.0f}%"
+    lines = [f"{APP_NAME} - {dev_name.replace('RME ', '')}", line]
     on = [text for text, is_on in (("Main out muted", main_muted), ("Dim on", dim)) if is_on]
     if on:
         lines.append(", ".join(on))

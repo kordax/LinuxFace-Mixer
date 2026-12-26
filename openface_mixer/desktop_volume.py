@@ -18,19 +18,39 @@ class DesktopVolume(QObject):
         self.current = None
         self.names = set()
         self._last_error = None
+        self._paused = False
+        self._unavailable = False
         self.process = QProcess(self)
         self.process.finished.connect(self._finished)
         self.process.errorOccurred.connect(self._process_error)
         self.timeout = QTimer(self, singleShot=True, interval=5000, timeout=self._timed_out)
         self.timer = QTimer(self, interval=2000, timeout=self.poll)
+        self._poll_debounce = QTimer(self, singleShot=True, interval=150, timeout=self.poll)
+
+    def pause(self):
+        """Suspend periodic pactl polling (for example while the window is hidden in the tray)."""
+        self._paused = True
+        self.timer.stop()
+        self._poll_debounce.stop()
+
+    def resume(self):
+        """Resume periodic pactl polling and refresh immediately when watching sinks."""
+        if not self._paused:
+            return
+        self._paused = False
+        if self.names and not self._unavailable:
+            self.timer.start()
+            self.poll()
 
     def stop(self):
         """Stop polling and end a running pactl, so the process is not destroyed while running."""
         self.names = set()
         self.pending.clear()
         self.timer.stop()
+        self._poll_debounce.stop()
         self.timeout.stop()
         self.current = None
+        self._unavailable = False
         if self.process.state() != QProcess.NotRunning:
             self.process.kill()
             self.process.waitForFinished(1000)
@@ -42,13 +62,18 @@ class DesktopVolume(QObject):
         self.names = names
         self.pending = {key: value for key, value in self.pending.items() if key[0] in names}
         if names:
-            self.timer.start()
-            self.poll()
+            if not self._paused and not self._unavailable:
+                self.timer.start()
+                self.poll()
         else:
             self.timer.stop()
+            self._poll_debounce.stop()
             self.values = {}
 
     def poll(self):
+        if self._paused or self._unavailable:
+            return
+        self._poll_debounce.stop()
         if self.names and self.current is None and not self.pending:
             self._start(("list", None, None), ["-f", "json", "list", "sinks"])
 
@@ -69,13 +94,18 @@ class DesktopVolume(QObject):
                     and self.current[1] == name))
 
     def _queue(self, name, kind, value):
+        if self._unavailable:
+            return
+        self._poll_debounce.stop()
         self.pending[(name, kind)] = value
         if self.current is None:
             self._next()
 
     def _next(self):
         if self.pending:
-            (name, kind), value = self.pending.popitem()
+            key = next(iter(self.pending))
+            value = self.pending.pop(key)
+            name, kind = key
             self._start(("set", name, kind), [f"set-sink-{kind}", name, value])
         else:
             self.poll()
@@ -92,6 +122,9 @@ class DesktopVolume(QObject):
 
     def _process_error(self, error):
         if error == QProcess.FailedToStart:
+            self._unavailable = True
+            self.timer.stop()
+            self._poll_debounce.stop()
             self.timeout.stop()
             self.current = None
             self.pending.clear()
@@ -110,7 +143,8 @@ class DesktopVolume(QObject):
             return
         output = bytes(self.process.readAllStandardOutput()).decode("utf-8", errors="replace")
         error = bytes(self.process.readAllStandardError()).decode("utf-8", errors="replace").strip()
-        if status != QProcess.NormalExit or code:
+        failed = status != QProcess.NormalExit or bool(code)
+        if failed:
             self._report(f"Desktop playback volume failed: {error or self.process.errorString()}")
             if current[0] == "list":
                 self.values = {}
@@ -118,14 +152,30 @@ class DesktopVolume(QObject):
         elif current[0] == "list":
             try:
                 entries = json.loads(output)
+                if not isinstance(entries, list):
+                    raise TypeError("expected a list of sinks")
                 values = {}
                 for entry in entries:
-                    name = entry["name"]
+                    if not isinstance(entry, dict):
+                        continue
+                    name = entry.get("name")
                     if name not in self.names:
                         continue
-                    volume = max(channel["value"] for channel in entry["volume"].values())
+                    vol_map = entry.get("volume")
+                    if not isinstance(vol_map, dict) or not vol_map:
+                        continue
+                    chan_vals = [
+                        channel["value"] for channel in vol_map.values()
+                        if isinstance(channel, dict)
+                        and isinstance(channel.get("value"), (int, float))
+                        and not isinstance(channel.get("value"), bool)
+                        and channel["value"] >= 0
+                    ]
+                    if not chan_vals:
+                        continue
+                    volume = max(chan_vals)
                     db = NEG_INF if volume == 0 else 60 * math.log10(volume / 65536)
-                    values[name] = (db, entry["mute"])
+                    values[name] = (db, bool(entry.get("mute", False)))
             except (ValueError, KeyError, TypeError) as exc:
                 self.values = {}
                 self.changed.emit()
@@ -142,4 +192,7 @@ class DesktopVolume(QObject):
         if self.pending:
             self._next()
         elif current[0] == "set":
-            self.poll()
+            if failed:
+                self.poll()
+            elif not self._paused and not self._unavailable and self.names:
+                self._poll_debounce.start()

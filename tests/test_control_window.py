@@ -65,7 +65,9 @@ class ControlRoomTest(WindowCase):
         menu["None"].trigger()
         self.assertEqual(self.cr["phones"], [])
         self.assertEqual(self.panel.choices["phones"].currentText(), "None")
-        self.assertTrue(all(a.isEnabled() for a in self.menu("phones").values()))
+        phones_menu = self.menu("phones")
+        self.assertFalse(phones_menu["AD1 1/2"].isEnabled())    # Main Out cannot overlap Phones
+        self.assertTrue(all(a.isEnabled() for n, a in phones_menu.items() if n != "AD1 1/2"))
 
     def test_talkback_to_further_outputs(self):
         self.cr["talkback"] = True
@@ -205,7 +207,7 @@ class ControlRoomTest(WindowCase):
         self.assertGreaterEqual(room.viewport().height(), self.w.control_playback_strips[0].height())
         self.w.row_play.set_folded(False)
 
-    def test_display_control_room_toggle_also_hides_desktop_playback(self):
+    def test_display_control_room_toggle_keeps_desktop_playback_visible(self):
         self.addCleanup(self.set_desktop_pairs)
         box = self.w.settings.show_boxes[m.CONTROL_ROOM_VIEW]
         self.addCleanup(box.setChecked, True)
@@ -213,11 +215,12 @@ class ControlRoomTest(WindowCase):
         self.assertFalse(self.w.control_playback.isHidden())
         self.assertFalse(self.w.control_playback_heading.isHidden())
         box.setChecked(False)
-        self.assertTrue(self.w.control_playback.isHidden())
-        self.assertTrue(self.w.control_playback_heading.isHidden())
+        self.assertFalse(self.w.control_playback.isHidden())
+        self.assertFalse(self.w.control_playback_heading.isHidden())
         self.assertTrue(self.w.control_mixer.isHidden())
         box.setChecked(True)
         self.assertFalse(self.w.control_playback.isHidden())
+        self.assertFalse(self.w.control_mixer.isHidden())
 
     def test_desktop_playback_strip_stereo_and_meter(self):
         self.addCleanup(self.set_desktop_pairs)
@@ -297,7 +300,7 @@ class ControlRoomTest(WindowCase):
         self.w.refresh_control_mixer()
         b = next(s for s in self.w.control_strips if s.name == "Speaker B")
         b.destination.click()
-        self.assertEqual(self.st["selected"], 1)
+        self.assertEqual(self.st["selected"], 0)
         self.assertTrue(b._selected)
         b.cue.click()
         self.assertEqual(self.w.cue, 1)

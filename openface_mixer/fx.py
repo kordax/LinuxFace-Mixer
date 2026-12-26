@@ -29,7 +29,8 @@ another controller left in the unit.
 import copy
 import math
 
-from .model import any_solo, is_num, valid_key
+from . import control_room
+from .model import any_solo, is_num, muted_by_groups, valid_key
 
 # ------------------------------------------------------------------ parameters
 # (key, scale (raw = value * scale), low, high, default), low/high/default in display units.
@@ -93,7 +94,9 @@ ECHO = ("echo", (
 ROOM_BANDS = 9
 ROOM_TYPE_BANDS = (1, 8, 9)           # bands with a filter type; the others are peak filters
 ROOM_EQ_DEFAULT_FREQS = (60, 120, 250, 500, 1000, 2000, 4000, 8000, 16000)
-ROOM_DELAY = ("delay", 10, 0.0, 42.5, 0.0)          # ms, 0.1 ms steps
+# Live UCX II factory default reads 0; RME UCX II spec is 0.00..42.50 ms in 0.01 ms steps
+# (scale 100). Live Room EQ readback block sits at 0x35d0 + 0x20*out; write block at 0x3400.
+ROOM_DELAY = ("delay", 100, 0.0, 42.5, 0.0)         # ms, 0.01 ms steps
 VOLUME_CAL = ("volcal", 100, -24.0, 3.0, 0.0)        # dB, per output (Room EQ panel)
 
 FX_MIN_DB = -65.0                     # FX send / return: -65.0 dB and below is off
@@ -400,7 +403,7 @@ def _fill(cur, base):
 def _levels(cur, n):
     if not isinstance(cur, list) or len(cur) != n:
         return [None] * n
-    return [v if is_num(v) else None for v in cur]
+    return [min(0.0, float(v)) if is_num(v) and v > FX_MIN_DB else None for v in cur]
 
 
 def _hold(cur, params, prefix=""):
@@ -463,14 +466,16 @@ def checked_input_sends(values, count):
 
 
 def input_send_commands(values, reg, st=None):
-    """Keep unknown sends untouched; controlled sends follow mute and solo."""
+    """Keep unknown sends untouched; controlled sends follow mute, mute groups and solo."""
     soloing = bool(st) and any_solo(st)
+    group_muted = {(k, ch) for k, ch, _p in muted_by_groups(st)} if st else set()
     words = []
     for c, value in enumerate(values):
         if value is None:
             words.append(0)
             continue
-        if st and (st["mute"]["in"][c] or (soloing and not st["solo"]["in"][c])):
+        if st and (st["mute"]["in"][c] or ("in", c) in group_muted
+                   or (soloing and not st["solo"]["in"][c])):
             value = None
         words.append(reg(c, 0x01, level_raw(value)))
     return words
@@ -543,15 +548,21 @@ def effect_channels(kind, channels):
     return channels if kind == "out" else channels[:1]
 
 
-def commands(fx, m, st=None, usb=False):
+def commands(fx, m, st=None, usb=False, cr_state=None, cue=None, cr_fx=None):
     """All effect commands for fx (st["hw"]["fx"]), in a fixed slot order.
 
     st: the mixer state, for what depends on the mix (None: nothing linked, muted or soloed).
     A linked input or playback pair gets its left channel's effects and FX send on both
     channels. A linked playback pair sends its left channel to the FX unit's left input and
     its right channel to the right, as TotalMix does; a mono playback channel goes to both.
-    A muted channel, and one left out because another is soloed, sends nothing to the FX unit."""
+    A muted channel, one silenced by an active mute group, and one left out because another is
+    soloed send nothing to the FX unit.
+
+    When cr_fx, cr_state or cue is passed, output FX returns reflect Control Room routing
+    (output mutes, Cue, Ext In, Speaker B mirroring, Talkback Dim); when omitted, raw fx["ret"]
+    values are emitted for backward compatibility."""
     soloing = bool(st) and any_solo(st)
+    group_muted = {(k, ch) for k, ch, _p in muted_by_groups(st)} if st else set()
 
     def linked(kind, c):
         return bool(st) and bool(st["stereo"][kind][c // 2])
@@ -560,9 +571,23 @@ def commands(fx, m, st=None, usb=False):
         return c - 1 if c % 2 and linked(kind, c) else c
 
     def send(kind, c):
-        if st and (st["mute"][kind][c] or (soloing and not st["solo"][kind][c])):
+        if st and (st["mute"][kind][c] or (kind, c) in group_muted
+                   or (soloing and not st["solo"][kind][c])):
             return None
         return fx["send"][kind][own(kind, c)]
+
+    if cr_fx is not None:
+        returns = cr_fx
+    elif cr_state is not None or cue is not None:
+        if cr_state is True or cr_state is None:
+            eff_st = st or {}
+        elif isinstance(cr_state, dict) and ("control_room" in cr_state or "out" in cr_state):
+            eff_st = cr_state
+        else:
+            eff_st = {**(st or {}), "control_room": cr_state}
+        returns = control_room.fx_return_gains(eff_st, fx["ret"], cue=cue)
+    else:
+        returns = fx["ret"]
 
     words = []
     for c in range(m.n_in):
@@ -577,7 +602,7 @@ def commands(fx, m, st=None, usb=False):
             words.append(play_send_word(mixer, p,
                                         g if not linked("play", p) or p % 2 == side else 0))
     for c in range(m.n_out):
-        words.append(m.out_return_word(c, level_raw(fx["ret"][c])))
+        words.append(m.out_return_word(c, level_raw(returns[c])))
     words += _unit_words(m, REVERB, fx["reverb"])
     words += _unit_words(m, ECHO, fx["echo"])
     if m.room_eq:
@@ -678,8 +703,12 @@ def paste_channel(fx, kind, channels, data, m):
 
 # ------------------------------------------------------------------ curves
 def _biquad(kind, f0, gain_db, q, rate=48000.0):
-    """RBJ cookbook coefficients (b0, b1, b2, a0, a1, a2)."""
+    """RBJ cookbook coefficients (b0, b1, b2, a0, a1, a2), plus a true 1st-order bilinear
+    highpass ("highpass1") for odd Low Cut orders (6 and 18 dB/oct)."""
     w0 = 2 * math.pi * min(f0, rate * 0.49) / rate
+    if kind == "highpass1":
+        k = math.tan(w0 / 2)
+        return (1.0, -1.0, 0.0, 1.0 + k, k - 1.0, 0.0)
     cw, sw = math.cos(w0), math.sin(w0)
     a = 10 ** (gain_db / 40)
     alpha = sw / (2 * max(q, 0.05))
@@ -712,28 +741,35 @@ BAND_KINDS = {
     "High Pass": "highpass", "Low Pass": "lowpass",
 }
 
+# Butterworth highpass section Q factors by filter order (1..4 -> 6..24 dB/oct).
+_BUTTERWORTH_HP_Q = {
+    1: (),
+    2: (1.0 / math.sqrt(2.0),),
+    3: (1.0,),
+    4: (0.541196100146197, 1.3065629648763766),
+}
 
-def eq_filters(ch, m):
-    """The channel's active filters as biquads, for the response curve."""
+
+def eq_filters(ch, m, rate=48000.0):
+    """The channel's active filters as biquads at sample rate `rate`, for the response curve."""
     filters = []
     if ch["lc"]:
-        # 6 dB/oct per order: a first-order-like slope drawn as cascaded 2nd-order sections
         order = ch["lc_slope"] + 1
-        for _ in range(order // 2):
-            filters.append(_biquad("highpass", ch["lc_freq"], 0, 0.707))
         if order % 2:
-            filters.append(_biquad("highpass", ch["lc_freq"], 0, 0.5))
+            filters.append(_biquad("highpass1", ch["lc_freq"], 0, 0.7071, rate=rate))
+        for q in _BUTTERWORTH_HP_Q.get(order, (1.0 / math.sqrt(2.0),) * (order // 2)):
+            filters.append(_biquad("highpass", ch["lc_freq"], 0, q, rate=rate))
     if ch["eq"]:
         types1, types3 = m.eq_types
         bands = ((types1[min(ch["eq_t1"], len(types1) - 1)], 1), ("Peak", 2),
                  (types3[min(ch["eq_t3"], len(types3) - 1)], 3))
         for name, b in bands:
             filters.append(_biquad(BAND_KINDS[name], ch[f"eq_f{b}"], ch[f"eq_g{b}"],
-                                   ch[f"eq_q{b}"]))
+                                   ch[f"eq_q{b}"], rate=rate))
     return filters
 
 
-def room_filters(room, m):
+def room_filters(room, m, rate=48000.0):
     if not room["on"]:
         return []
     types1, types3 = m.eq_types
@@ -744,13 +780,14 @@ def room_filters(room, m):
             name = types1[min(room["t1"], len(types1) - 1)]
         elif b in (8, 9):
             name = types3[min(room[f"t{b}"], len(types3) - 1)]
-        out.append(_biquad(BAND_KINDS[name], room[f"f{b}"], room[f"g{b}"], room[f"q{b}"]))
+        out.append(_biquad(BAND_KINDS[name], room[f"f{b}"], room[f"g{b}"], room[f"q{b}"],
+                           rate=rate))
     return out
 
 
-def response(filters, freqs):
+def response(filters, freqs, rate=48000.0):
     """Summed magnitude response in dB of filters at each frequency."""
-    return [sum(_mag_db(c, f) for c in filters) for f in freqs]
+    return [sum(_mag_db(c, f, rate=rate) for c in filters) for f in freqs]
 
 
 def dynamics_curve(ch, levels):

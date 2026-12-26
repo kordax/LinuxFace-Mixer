@@ -1,7 +1,8 @@
+import math
 import unittest
 
 from openface_mixer import control_room as cr
-from openface_mixer import model as m
+from openface_mixer import devices, model as m
 
 
 def gain(g, out, src):
@@ -95,7 +96,7 @@ class ControlRoomTest(unittest.TestCase):
         room.update(phones=[3], encoder="phones", talkback=True, talkback_src=7)
         self.assertEqual(cr.step_volume(st, -2)[0], "out:3")
         g, _ = run(st)
-        self.assertEqual(gain(g, 6, 7), 1.0)
+        self.assertAlmostEqual(gain(g, 6, 7), cr.TALKBACK_PAN_LAW, places=6)
 
     def test_old_state_unassigns_speaker_b_unless_on(self):
         st = mixed()
@@ -128,10 +129,43 @@ class ControlRoomTest(unittest.TestCase):
         st["control_room"] = {"talkback": True, "talkback_src": 7}
         g, _ = run(st)
         ph = 2 * (m.N_PAIRS - 1)
-        self.assertEqual(gain(g, ph, 7), 1.0)
-        self.assertEqual(gain(g, ph + 1, 7), 1.0)
+        self.assertAlmostEqual(gain(g, ph, 7), cr.TALKBACK_PAN_LAW, places=6)
+        self.assertAlmostEqual(gain(g, ph + 1, 7), cr.TALKBACK_PAN_LAW, places=6)
         self.assertAlmostEqual(gain(g, ph, m.N_IN + ph), 0.1, places=6)   # playback dimmed
         self.assertAlmostEqual(gain(g, 0, 0), 1.0)                         # main untouched
+
+    def test_talkback_follows_speaker_b_and_custom_gain(self):
+        st = mixed()
+        c = cr.control_room(st)
+        c.update(main=0, main_b=1, speaker_b=True, phones=[], talkback=True, talkback_src=7,
+                 talkback_dests=[0], talkback_dim_db=-6.0, talkback_gain=-6.0)
+        g, _ = run(st)
+        want = m.db2lin(-6.0) * math.sqrt(0.5)
+        # Main (pair 0) is silent while Speaker B (pair 1) is active: Talkback routes to pair 1
+        self.assertEqual(gain(g, 0, 7), 0.0)
+        self.assertEqual(gain(g, 1, 7), 0.0)
+        self.assertAlmostEqual(gain(g, 2, 7), want, places=6)
+        self.assertAlmostEqual(gain(g, 3, 7), want, places=6)
+        self.assertAlmostEqual(gain(g, 2, 0), m.db2lin(-6.0), places=6)    # dimmed on Speaker B
+
+    def test_fx_return_gains(self):
+        st = mixed()
+        c = cr.control_room(st)
+        c.update(main=0, main_b=1, phones=[3], speaker_b=True, talkback=True,
+                 talkback_dests=[0], talkback_dim_db=-10.0)
+        ret = [None] * 20
+        ret[0] = ret[1] = -6.0
+        ret[2] = ret[3] = -12.0
+        ret[6] = ret[7] = -3.0
+        eff = cr.fx_return_gains(st, ret)
+        # Main moved to Speaker B, then dimmed by -10 dB via talkback_dests=[0] -> active=1
+        self.assertEqual(eff[:2], [None, None])
+        self.assertEqual(eff[2:4], [-16.0, -16.0])
+        self.assertEqual(eff[6:8], [-13.0, -13.0])
+        # With talkback=False, no dim
+        eff_no_tb = cr.fx_return_gains(st, ret, talkback=False)
+        self.assertEqual(eff_no_tb[2:4], [-6.0, -6.0])
+        self.assertEqual(eff_no_tb[6:8], [-3.0, -3.0])
 
     def talkback_pairs(self, st):
         g, _ = run(st)
@@ -226,8 +260,9 @@ class LoadTest(unittest.TestCase):
         bad = {"main": (m.N_PAIRS, -2, -1.0, "x", 1.5, True, None),
                "phones": (m.N_PAIRS, "x", [m.N_PAIRS], [1, "x"], [0, 1, 2, 3, 4], 1.5, None, True),
                "recall_db": (6.5, -81, "x", None, float("nan"), True),
+               "talkback_gain": (6.5, -81, "x", None, float("nan"), True),
                "main_b": (m.N_PAIRS, -2, "x"), "talkback_src": (m.N_IN, -4, "a"),
-               "ext_src": (m.N_IN - 1, -1, "a"),
+               "ext_src": (m.N_IN - 1, -1, 1, 3, "a"),
                "talkback_dests": (5, "x", [99], [0, "x"], None),
                "dim_db": (20.0, "x", None, float("nan")), "talkback_dim_db": (6, "x"),
                "encoder": (5, "aux", None), "dim": (1, "x"), "mono": (None,),
@@ -239,6 +274,33 @@ class LoadTest(unittest.TestCase):
                     st["control_room"] = dict(base, **{key: value})
                     self.assertEqual(cr.load(st, 8), base)
                     self.usable(st)
+
+    def test_sanitize_rejects_overlaps_odd_ext_src_and_device_bounds(self):
+        ucx = devices.DEVICES["ucx2"]       # 20 inputs (0..19), 10 output pairs (0..9)
+        st = m.default_state()
+        st["control_room"] = {
+            "main": 2, "main_b": 2, "speaker_b": True, "phones": [2, 3, 3, 5],
+            "ext_src": 3, "talkback_src": 25, "talkback_dests": [1, 12],
+            "version": cr.CR_VERSION,
+        }
+        c = cr.load(st, ucx.phones_pair(1), dev=ucx)
+        self.assertEqual(c["main"], 2)
+        self.assertEqual(c["main_b"], cr.NO_PAIR)       # overlapped main
+        self.assertFalse(c["speaker_b"])
+        self.assertEqual(c["phones"], [3, 5])           # dropped overlap (2) and dup (3)
+        self.assertEqual(c["ext_src"], 0)               # odd ext_src rejected
+        self.assertEqual(c["talkback_src"], 0)          # out-of-range input rejected
+        self.assertEqual(c["talkback_dests"], [])       # invalid list containing out-of-range pair reset
+
+        # Out-of-range phones pair resets to device phones default
+        c_oor = cr.sanitize({"main": 2, "phones": [15], "version": cr.CR_VERSION},
+                            phones=3, dev=ucx)
+        self.assertEqual(c_oor["phones"], [3])
+
+        # Overlapping phones with main and main_b are both stripped
+        c2 = cr.sanitize({"main": 0, "main_b": 1, "phones": [0, 1, 3], "version": cr.CR_VERSION},
+                         phones=3, dev=ucx)
+        self.assertEqual(c2["phones"], [3])
 
     def test_good_values_are_kept(self):
         st = m.default_state()
@@ -254,6 +316,25 @@ class LoadTest(unittest.TestCase):
         st = m.default_state()
         st["control_room"] = dict(cr.default_control_room(8), main=cr.NO_PAIR)
         self.assertEqual(cr.load(st, 8)["main"], cr.NO_PAIR)
+
+    def test_talkback_src_none_allowed_and_guarded(self):
+        st = mixed()
+        st["control_room"] = dict(cr.default_control_room(8), talkback_src=cr.NO_PAIR,
+                                  talkback=True, phones=[3])
+        c = cr.sanitize(st["control_room"], phones=8)
+        self.assertEqual(c["talkback_src"], cr.NO_PAIR)
+        # Active talkback with talkback_src == NO_PAIR must leave gains and FX returns untouched
+        base_g = list(m.compute_matrix(st))
+        g, _ = run(st)
+        self.assertEqual(list(g), base_g)
+        ret = [-6.0] * 20
+        self.assertEqual(cr.fx_return_gains(st, ret), ret)
+        # Invalid types/values remain rejected
+        for bad_src in (-2, -1.0, False, None):
+            self.assertEqual(
+                cr.sanitize({"talkback_src": bad_src, "version": cr.CR_VERSION}, phones=8)["talkback_src"],
+                0,
+            )
 
     def test_old_control_room_is_still_upgraded(self):
         st = m.default_state()

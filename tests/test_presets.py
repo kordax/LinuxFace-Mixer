@@ -28,13 +28,36 @@ class ChannelFxPresetTest(unittest.TestCase):
 
     def test_damaged_banks_are_rejected_without_overwriting(self):
         for content in ('{bad', '{"version": 1, "eq": {}, "dyn": []}',
-                        '{"version": 1, "eq": {"bad": {"model": [], "data": {}}}, "dyn": {}}',
-                        '{"version": 1, "eq": {"bad": {"model": "ff802", "data": {}}}, "dyn": {}}'):
+                        '{"version": 99, "eq": {}, "dyn": {}}'):
             with self.subTest(content=content):
                 self.path.write_text(content)
                 with self.assertRaises(ValueError):
                     load_channel_fx_presets(self.path)
                 self.assertEqual(self.path.read_text(), content)
+
+    def test_damaged_or_unknown_individual_entries_are_skipped_with_warnings(self):
+        good_eq = fx.copy_channel_preset(fx.default_channel(fx.MODELS["ff802"]), "eq")
+        payload = {
+            "version": 1,
+            "eq": {
+                "Good EQ": {"model": "ff802", "data": good_eq},
+                "Bad model type": {"model": [], "data": {}},
+                "Unknown model": {"model": "future_box", "data": good_eq},
+                "Bad data": {"model": "ff802", "data": {}},
+            },
+            "dyn": {"Bad entry": "not-a-dict"},
+        }
+        raw = json.dumps(payload)
+        self.path.write_text(raw)
+        banks, warnings = load_channel_fx_presets(self.path, return_warnings=True)
+        self.assertEqual(list(banks["eq"]), ["Good EQ"])
+        self.assertEqual(banks["dyn"], {})
+        self.assertEqual(len(warnings), 4)
+        self.assertEqual(self.path.read_text(), raw)
+        # Default return value remains the banks dict for existing callers
+        collected = []
+        self.assertEqual(load_channel_fx_presets(self.path, warnings=collected), banks)
+        self.assertEqual(len(collected), 4)
 
     def test_cross_model_adjustments_and_validation(self):
         src, dst = fx.MODELS["ucx2"], fx.MODELS["ff802"]

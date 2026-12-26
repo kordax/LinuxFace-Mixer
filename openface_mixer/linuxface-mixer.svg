@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="chassis" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0e1011"/>
+      <stop offset="55%" stop-color="#131312"/>
+      <stop offset="100%" stop-color="#171512"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#e8e2d2" stop-opacity="0.09"/>
+      <stop offset="35%" stop-color="#e8e2d2" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="goldCap" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f0d391"/>
+      <stop offset="52%" stop-color="#e5c279"/>
+      <stop offset="100%" stop-color="#c9a359"/>
+    </linearGradient>
+    <linearGradient id="boneCap" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f4efe3"/>
+      <stop offset="52%" stop-color="#e8e2d2"/>
+      <stop offset="100%" stop-color="#cec6b4"/>
+    </linearGradient>
+  </defs>
+  <!-- Machined studio-console squircle chassis -->
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#chassis)"/>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#sheen)"/>
+  <rect x="9.5" y="9.5" width="237" height="237" rx="52.5" fill="none" stroke="#e8e2d2" stroke-opacity="0.22" stroke-width="2"/>
+
+  <!-- Precision recessed fader rails -->
+  <g>
+    <rect x="50" y="46" width="12" height="164" rx="6" fill="#060708" stroke="#e8e2d2" stroke-opacity="0.1" stroke-width="1"/>
+    <rect x="53" y="148" width="6" height="59" rx="3" fill="#e8e2d2" fill-opacity="0.28"/>
+
+    <rect x="102" y="46" width="12" height="164" rx="6" fill="#060708" stroke="#e8e2d2" stroke-opacity="0.1" stroke-width="1"/>
+    <rect x="105" y="92" width="6" height="115" rx="3" fill="#e5c279" fill-opacity="0.52"/>
+
+    <rect x="154" y="46" width="12" height="164" rx="6" fill="#060708" stroke="#e8e2d2" stroke-opacity="0.1" stroke-width="1"/>
+    <rect x="157" y="124" width="6" height="83" rx="3" fill="#e8e2d2" fill-opacity="0.28"/>
+  </g>
+
+  <!-- Staggered studio fader caps -->
+  <g>
+    <!-- Channel 1: Bone cap -->
+    <rect x="38" y="136" width="36" height="28" rx="6" fill="#000000" fill-opacity="0.45" transform="translate(0,4)"/>
+    <rect x="38" y="136" width="36" height="28" rx="6" fill="url(#boneCap)"/>
+    <rect x="42" y="148.5" width="28" height="3" rx="1.5" fill="#171512"/>
+
+    <!-- Channel 2: Warm honey-gold hero cap -->
+    <rect x="90" y="78" width="36" height="28" rx="6" fill="#000000" fill-opacity="0.45" transform="translate(0,4)"/>
+    <rect x="90" y="78" width="36" height="28" rx="6" fill="url(#goldCap)"/>
+    <rect x="94" y="90.5" width="28" height="3" rx="1.5" fill="#171512"/>
+
+    <!-- Channel 3: Bone cap -->
+    <rect x="142" y="112" width="36" height="28" rx="6" fill="#000000" fill-opacity="0.45" transform="translate(0,4)"/>
+    <rect x="142" y="112" width="36" height="28" rx="6" fill="url(#boneCap)"/>
+    <rect x="146" y="124.5" width="28" height="3" rx="1.5" fill="#171512"/>
+  </g>
+
+  <!-- Crisp stereo LED meter bars (L / R) -->
+  <g>
+    <!-- Left meter channel -->
+    <rect x="194" y="50" width="11" height="14" rx="3" fill="#f07860"/>
+    <rect x="194" y="70" width="11" height="14" rx="3" fill="#d9a74a"/>
+    <rect x="194" y="90" width="11" height="14" rx="3" fill="#d9a74a"/>
+    <rect x="194" y="110" width="11" height="14" rx="3" fill="#78c88c"/>
+    <rect x="194" y="130" width="11" height="14" rx="3" fill="#78c88c"/>
+    <rect x="194" y="150" width="11" height="14" rx="3" fill="#78c88c"/>
+    <rect x="194" y="170" width="11" height="14" rx="3" fill="#78c88c"/>
+    <rect x="194" y="190" width="11" height="14" rx="3" fill="#78c88c"/>
+
+    <!-- Right meter channel -->
+    <rect x="209" y="50" width="11" height="14" rx="3" fill="#f07860" fill-opacity="0.22"/>
+    <rect x="209" y="70" width="11" height="14" rx="3" fill="#d9a74a"/>
+    <rect x="209" y="90" width="11" height="14" rx="3" fill="#d9a74a"/>
+    <rect x="209" y="110" width="11" height="14" rx="3" fill="#78c88c"/>
+    <rect x="209" y="130" width="11" height="14" rx="3" fill="#78c88c"/>
+    <rect x="209" y="150" width="11" height="14" rx="3" fill="#78c88c"/>
+    <rect x="209" y="170" width="11" height="14" rx="3" fill="#78c88c"/>
+    <rect x="209" y="190" width="11" height="14" rx="3" fill="#78c88c"/>
+  </g>
+</svg>

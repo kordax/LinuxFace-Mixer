@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <poll.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,14 +23,19 @@
 #include "fireface_fw.h"
 #include "fireface_usb.h"
 
-#define SEQ_DEVICE      "/dev/snd/seq"
-#define UNSENT          0xffffffffu
-#define DEFAULT_BUDGET  384        /* bytes per tick when the MIDI buffer can't be read */
-#define BUDGET_MARGIN   128        /* left free for other writers (PipeWire's MIDI bridge) */
+#define SEQ_DEVICE        "/dev/snd/seq"
+#define UNSENT            0xffffffffu
+#define DEFAULT_BUDGET    384      /* bytes per tick when the MIDI buffer can't be read */
+#define MAX_TICK_BUDGET   (2 * (long)FF802USB_BATCH_LEN(FF802USB_BATCH_MAX)) /* 174 B per 20 ms tick */
+#define BUDGET_MARGIN     128      /* left free for other writers (PipeWire's MIDI bridge) */
 #define LEVELS_TIMEOUT_MS 1000     /* meters count as live while level packets keep coming */
-#define CLOCK_READBACK_MS 1500   /* wait before asking for the clock source after setting it */
-#define WRITE_TIMEOUT_MS 200
-#define SEQ_EXT_MASK    0xc0000000u  /* flag bits the kernel keeps in ext.len */
+#define CLOCK_READBACK_MS 1500     /* wait before asking for the clock source after setting it */
+#define WRITE_TIMEOUT_MS  10       /* short poll wait on EAGAIN to avoid stalling usb_lock */
+#define ROOM_CACHE_MIN    512      /* re-read /proc midi0 once tracked room drops below this */
+#define ROOM_CACHE_MAX_MS 200      /* or once the cached room is older than this */
+#define CMD_MAP_BUCKETS   4096u    /* power-of-2 hash buckets for dev_cmd/sent_cmd lookup */
+#define SEQLOCK_TRIES     8
+#define SEQ_EXT_MASK      0xc0000000u  /* flag bits the kernel keeps in ext.len */
 #ifndef SNDRV_SEQ_PORT_CAP_UMP_ENDPOINT
 #define SNDRV_SEQ_PORT_CAP_UMP_ENDPOINT (1 << 9)   /* kernel headers before 6.5 */
 #endif
@@ -48,6 +54,7 @@ const struct ffusb_model ucx2usb_model = {
 	.card = "Fireface UCX II", .n_in = 20, .n_out = 20,
 	.n_src_in = 20, .control_port = 1, .vol_reg = 0x0500, .vol_step = 0x40,
 	.clock_reg = 0x3064, .rate_reg = 0x3065, .dump = 0x3e0467cd,
+	.cc_mix_reg = 0x307b, .out_mute_reg = 0x0502,
 };
 const struct ffusb_model ufxusb_model = {
 	.card = "Fireface UFX (", .n_in = 30, .n_out = 30,
@@ -76,6 +83,118 @@ const struct ffusb_model ufxplususb_model = {
 	.mixer_v2 = true, .mixer_ufxplus = true,
 };
 
+/* ---------- state ---------- */
+
+struct ff802usb {
+	const struct ffusb_model *m;
+	int fd;
+	struct snd_seq_addr me, dev;
+	int card;
+	int sub;                    /* the control port's rawmidi substream */
+	char dev_name[64];
+
+	struct ff802usb_rx rx;
+	struct ff802usb_info info;
+	uint8_t drain_buf[16384];
+	unsigned int seen_levels;
+	struct timespec last_levels;
+	struct timespec last_reply;  /* the unit's last SysEx, or when the port was opened */
+	struct timespec clock_written;   /* when the clock source was last set, for a fresh dump */
+	bool clock_dump_due;
+	unsigned int serial;
+
+	long budget;                /* bytes this sync may still send */
+	long cached_room;           /* tracked output room from last /proc midi0 read */
+	struct timespec cached_room_ts;
+	bool cached_room_valid;
+	/* sent_* holds what the hardware has (updated on send and on idle hardware readback);
+	 * shm_* holds what was last consumed from shared memory, so front-panel changes do not
+	 * snap back before the GUI reads hw_events and updates shared memory. */
+	uint32_t sent_gain[OFM_N_OUT][OFM_N_SRC];   /* encoded, or UNSENT */
+	uint32_t shm_gain[OFM_N_OUT][OFM_N_SRC];
+	uint32_t sent_vol[OFM_N_OUT];
+	uint32_t shm_vol[OFM_N_OUT];
+	uint32_t sent_mute[OFM_N_OUT];
+	uint32_t shm_mute[OFM_N_OUT];
+	uint32_t sent_cmd[OFM_N_DEV_CMD];           /* stored with parity, 0 = unsent */
+	uint32_t shm_cmd[OFM_N_DEV_CMD];
+	uint32_t sent_cc_mix;
+	int routes;
+
+	uint32_t last_matrix_seq;
+	uint32_t last_dev_seq;
+	bool pending_mix;
+	bool pending_cmd;
+	float snap_gain[OFM_N_OUT][OFM_N_SRC];
+	float snap_out_gain[OFM_N_OUT];
+	uint32_t snap_cmd[OFM_N_DEV_CMD];
+	bool snap_cmd_valid;
+	bool sent_map_dirty;
+	uint32_t snap_map_seq;
+	int16_t sent_map_head[CMD_MAP_BUCKETS];
+	int16_t sent_map_next[OFM_N_DEV_CMD];
+	int16_t snap_map_head[CMD_MAP_BUCKETS];
+	int16_t snap_map_next[OFM_N_DEV_CMD];
+};
+
+static long ms_since(const struct timespec *t);
+
+static inline unsigned int cmd_hash(unsigned int reg)
+{
+	return ((reg * 2654435761u) >> 20) & (CMD_MAP_BUCKETS - 1u);
+}
+
+static void rebuild_sent_map(struct ff802usb *f)
+{
+	memset(f->sent_map_head, 0xff, sizeof(f->sent_map_head));
+	for (int i = 0; i < OFM_N_DEV_CMD; i++) {
+		uint32_t sc = f->sent_cmd[i];
+		if (sc == 0)
+			continue;
+		unsigned int h = cmd_hash((sc >> 16) & 0x7fff);
+		f->sent_map_next[i] = f->sent_map_head[h];
+		f->sent_map_head[h] = (int16_t)i;
+	}
+	f->sent_map_dirty = false;
+}
+
+static void rebuild_snap_map(struct ff802usb *f, uint32_t seq)
+{
+	memset(f->snap_map_head, 0xff, sizeof(f->snap_map_head));
+	for (int i = 0; i < OFM_N_DEV_CMD; i++) {
+		uint32_t dc = f->snap_cmd[i];
+		if (dc == 0)
+			continue;
+		unsigned int h = cmd_hash((dc >> 16) & 0x7fff);
+		f->snap_map_next[i] = f->snap_map_head[h];
+		f->snap_map_head[h] = (int16_t)i;
+	}
+	f->snap_map_seq = seq;
+	f->snap_cmd_valid = true;
+}
+
+static bool snapshot_cmd_tries(struct ff802usb *f, const struct ofm_shm *s,
+			       uint32_t *seq_out, int max_tries)
+{
+	for (int tries = 0; tries < max_tries; tries++) {
+		uint32_t s1 = __atomic_load_n(&s->dev_seq, __ATOMIC_ACQUIRE);
+		if (s1 & 1u) {
+			if (tries + 1 < max_tries)
+				sched_yield();
+			continue;
+		}
+		memcpy(f->snap_cmd, s->dev_cmd, sizeof(f->snap_cmd));
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		uint32_t s2 = __atomic_load_n(&s->dev_seq, __ATOMIC_ACQUIRE);
+		if (s1 == s2) {
+			*seq_out = s1;
+			rebuild_snap_map(f, s1);
+			return true;
+		}
+	}
+	return false;
+}
+
 /* ---------- encoding (no I/O) ---------- */
 
 uint16_t ff802usb_encode_gain(float lin)
@@ -83,11 +202,13 @@ uint16_t ff802usb_encode_gain(float lin)
 	/* oscmix: L * 0x1000 | 0x8000 above -6 dB, L * 0x8000 below (finer steps) */
 	if (!(lin > 0.0f))
 		return 0;
+	if (lin >= 2.0f)
+		return 0xa000;
 	if (lin > 0.5f) {
-		long v = lround(lin * 4096.0);
+		long v = lround((double)lin * 4096.0);
 		return (uint16_t)(0x8000 | (v > 0x2000 ? 0x2000 : v));
 	}
-	long v = lround(lin * 32768.0);
+	long v = lround((double)lin * 32768.0);
 	return (uint16_t)(v < 1 ? 1 : v);
 }
 
@@ -122,17 +243,34 @@ static uint32_t get_word(const uint8_t *p)
 	return w;
 }
 
-void ff802usb_reg_msg(uint32_t word, uint8_t msg[FF802USB_MSG_LEN])
+size_t ff802usb_reg_batch_msg(const uint32_t *words, size_t n_words, uint8_t *msg, size_t cap)
 {
+	if (n_words == 0 || n_words > FF802USB_BATCH_MAX)
+		return 0;
+	size_t need = FF802USB_BATCH_LEN(n_words);
+	if (cap < need)
+		return 0;
 	memcpy(msg, SYSEX_HEAD, sizeof(SYSEX_HEAD));
 	msg[5] = 0;
-	put_word(msg + 6, ff802_parity(word));
-	msg[11] = 0xf7;
+	for (size_t i = 0; i < n_words; i++)
+		put_word(msg + 6 + 5 * i, ff802_parity(words[i]));
+	msg[need - 1] = 0xf7;
+	return need;
+}
+
+void ff802usb_reg_msg(uint32_t word, uint8_t msg[FF802USB_MSG_LEN])
+{
+	ff802usb_reg_batch_msg(&word, 1, msg, FF802USB_MSG_LEN);
 }
 
 uint32_t ffusb_vol_cmd(const struct ffusb_model *m, int out, int16_t vol)
 {
 	return (uint32_t)(m->vol_reg + m->vol_step * out) << 16 | (uint16_t)vol;
+}
+
+uint32_t ffusb_out_mute_cmd(const struct ffusb_model *m, int out, bool muted)
+{
+	return (uint32_t)(m->out_mute_reg + m->vol_step * out) << 16 | (muted ? 1u : 0u);
 }
 
 int ffusb_link_state(const struct ff802usb_info *info, long silent_ms)
@@ -150,23 +288,177 @@ uint32_t ff802usb_rate(unsigned int value)
 	return value < sizeof(rates) / sizeof(rates[0]) ? rates[value] : 0;
 }
 
+static uint32_t snap_standard_rate(unsigned long measured)
+{
+	static const uint32_t std[] = {
+		32000, 44100, 48000, 64000, 88200, 96000, 128000, 176400, 192000,
+	};
+	if (measured == 0 || measured > 768000)
+		return 0;
+	for (size_t i = 0; i < sizeof(std) / sizeof(std[0]); i++) {
+		unsigned long tol = std[i] / 50;   /* 2% tolerance for USB momentary freq jitter */
+		if (measured >= std[i] - tol && measured <= std[i] + tol)
+			return std[i];
+	}
+	return (uint32_t)measured;
+}
+
+uint32_t ff802usb_proc_rate(const char *text)
+{
+	if (text == NULL)
+		return 0;
+	const char *p = strstr(text, "Momentary freq =");
+	if (p != NULL) {
+		p += strlen("Momentary freq =");
+		unsigned long hz = strtoul(p, NULL, 10);
+		if (hz > 0)
+			return snap_standard_rate(hz);
+	}
+	static const char *const keys[] = {
+		"Sample rate =", "Sample rate:", "sample rate =", "sample rate:", "\nrate:",
+	};
+	for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+		p = strstr(text, keys[i]);
+		if (p != NULL) {
+			unsigned long hz = strtoul(p + strlen(keys[i]), NULL, 10);
+			if (hz > 0)
+				return snap_standard_rate(hz);
+		}
+	}
+	if (strncmp(text, "rate:", 5) == 0) {
+		unsigned long hz = strtoul(text + 5, NULL, 10);
+		if (hz > 0)
+			return snap_standard_rate(hz);
+	}
+	return 0;
+}
+
+static void push_hw_event(struct ofm_shm *s, uint32_t reg, uint16_t val, uint16_t flags)
+{
+	uint32_t head = __atomic_load_n(&s->hw_ev_head, __ATOMIC_RELAXED);
+	uint32_t tail = __atomic_load_n(&s->hw_ev_tail, __ATOMIC_ACQUIRE);
+	if ((uint32_t)(head - tail) >= OFM_HW_EVENTS_CAP) {
+		__atomic_fetch_add(&s->hw_ev_overflow, 1, __ATOMIC_RELAXED);
+		return;
+	}
+	s->hw_events[head & (OFM_HW_EVENTS_CAP - 1)] = (struct ofm_hw_event){
+		.reg = reg,
+		.val = val,
+		.flags = flags,
+	};
+	__atomic_store_n(&s->hw_ev_head, head + 1, __ATOMIC_RELEASE);
+}
+
+static void handle_hw_reg_report(struct ff802usb *f, const struct ofm_shm *s,
+				 unsigned int reg, uint16_t val)
+{
+	const struct ffusb_model *m = f->m;
+	if (!m->out_mute_reg)
+		return;   /* UCX II bidirectional readback tracking */
+
+	bool mix_idle = !f->pending_mix &&
+		(s == NULL || __atomic_load_n(&s->matrix_seq, __ATOMIC_ACQUIRE) == f->last_matrix_seq);
+	bool cmd_idle = !f->pending_cmd &&
+		(s == NULL || __atomic_load_n(&s->dev_seq, __ATOMIC_ACQUIRE) == f->last_dev_seq);
+
+	/* Output volume: vol_reg + vol_step * o */
+	if (reg >= m->vol_reg && (reg - m->vol_reg) % m->vol_step == 0) {
+		int o = (int)((reg - m->vol_reg) / m->vol_step);
+		if (o >= 0 && o < m->n_out) {
+			if (f->sent_vol[o] == UNSENT || mix_idle)
+				f->sent_vol[o] = (uint32_t)val;
+			return;
+		}
+	}
+
+	/* Output mute: out_mute_reg + vol_step * o */
+	if (reg >= m->out_mute_reg && (reg - m->out_mute_reg) % m->vol_step == 0) {
+		int o = (int)((reg - m->out_mute_reg) / m->vol_step);
+		if (o >= 0 && o < m->n_out) {
+			if (f->sent_mute[o] == UNSENT || mix_idle)
+				f->sent_mute[o] = val ? 1u : 0u;
+			return;
+		}
+	}
+
+	/* Mixer crosspoint: 0x4000 + 0x40 * o + msrc */
+	if (!m->mixer_v2 && reg >= 0x4000u && reg < 0x4000u + 0x40u * (unsigned int)m->n_out) {
+		int o = (int)((reg - 0x4000u) / 0x40u);
+		int msrc = (int)((reg - 0x4000u) % 0x40u);
+		int k = -1;
+		if (msrc < m->n_src_in)
+			k = msrc;
+		else if (msrc >= FF802_PLAY_SRC && msrc - FF802_PLAY_SRC < m->n_out)
+			k = m->n_src_in + (msrc - FF802_PLAY_SRC);
+		if (k >= 0 && (f->sent_gain[o][k] == UNSENT || mix_idle))
+			f->sent_gain[o][k] = ((uint32_t)reg << 16) | val;
+		return;
+	}
+
+	/* Channel, FX and option settings in cached snap_cmd[] / sent_cmd[] via O(1) hash map */
+	uint32_t dseq = s ? __atomic_load_n(&s->dev_seq, __ATOMIC_ACQUIRE) : 0;
+	if (s != NULL && (!f->snap_cmd_valid || dseq != f->snap_map_seq) && !(dseq & 1u)) {
+		uint32_t snap_dseq = 0;
+		snapshot_cmd_tries(f, s, &snap_dseq, 1);
+	}
+	if (f->sent_map_dirty)
+		rebuild_sent_map(f);
+
+	uint32_t pw = ff802_parity(((uint32_t)reg << 16) | val);
+	unsigned int h = cmd_hash(reg);
+	for (int16_t i = f->sent_map_head[h]; i >= 0; i = f->sent_map_next[i]) {
+		uint32_t sc = f->sent_cmd[i];
+		if (sc != 0 && ((sc >> 16) & 0x7fff) == reg && cmd_idle)
+			f->sent_cmd[i] = pw;
+	}
+	if (f->snap_cmd_valid) {
+		for (int16_t i = f->snap_map_head[h]; i >= 0; i = f->snap_map_next[i]) {
+			uint32_t sc = f->sent_cmd[i];
+			uint32_t dc = f->snap_cmd[i];
+			if (sc == 0 && dc != 0 && ((dc >> 16) & 0x7fff) == reg) {
+				f->sent_cmd[i] = pw;
+				f->sent_map_next[i] = f->sent_map_head[h];
+				f->sent_map_head[h] = i;
+			}
+		}
+	}
+}
+
 static void levels(const struct ffusb_model *m, int subid, const uint8_t *p, size_t n_words,
 		   struct ofm_shm *s)
 {
-	float *dst, *rms;
+	uint32_t mode = __atomic_load_n(&s->meter_mode, __ATOMIC_RELAXED);
+	int in_subid = (mode & OFM_METER_IN_POST_FX) ? 1 : 4;
+	int out_subid = (mode & OFM_METER_OUT_PRE_FADER) ? 3 : 5;
+	float *dst, *rms, *over;
 	int n;
 
-	switch (subid) {
-	case 4: dst = s->peak_src; rms = s->rms_src; n = m->n_in; break;     /* inputs, pre FX */
-	case 2: dst = s->peak_src + OFM_N_IN; rms = s->rms_src + OFM_N_IN; n = m->n_out;
-		break;                                                    /* playback */
-	case 5: dst = s->peak_out; rms = s->rms_out; n = m->n_out; break;  /* outputs, post fader */
-	default: return;
+	if (subid == in_subid) {
+		dst = s->peak_src;
+		rms = s->rms_src;
+		over = s->over_src;
+		n = m->n_in;
+	} else if (subid == 2) {
+		dst = s->peak_src + OFM_N_IN;
+		rms = s->rms_src + OFM_N_IN;
+		over = s->over_src + OFM_N_IN;
+		n = m->n_out;
+	} else if (subid == out_subid) {
+		dst = s->peak_out;
+		rms = s->rms_out;
+		over = s->over_out;
+		n = m->n_out;
+	} else {
+		return;
 	}
+
 	for (int i = 0; i < n && 3 * (size_t)i + 2 < n_words; i++) {
 		uint32_t peak = get_word(p + 5 * (3 * i + 2));
 		float v = (float)((peak >> 4) & 0xffffff) / 8388608.0f;
 		raise_peak(&dst[i], v > 1.0f ? 1.0f : v);
+		unsigned int ov = peak & 0xfu;
+		if (ov > 0)
+			raise_over(&over[i], (float)ov);
 		/* twice the mean square of the peak words, as the Digiface's (oscmix, "Protocol") */
 		uint64_t ms = get_word(p + 5 * (3 * i)) | (uint64_t)get_word(p + 5 * (3 * i + 1)) << 32;
 		float r = (float)sqrt((double)ms / 0x1p55);
@@ -188,17 +480,36 @@ int ff802usb_handle_sysex(const uint8_t *msg, size_t len, struct ff802usb_info *
 	if (subid == 0) {
 		for (size_t i = 0; i < n_words; i++) {
 			uint32_t w = get_word(p + 5 * i);
-			unsigned int reg = (w >> 16) & 0x7fff, val = w & 0xffff;
+			unsigned int reg = (w >> 16) & 0x7fff;
+			uint16_t val = (uint16_t)(w & 0xffff);
 			if (reg == info->m->clock_reg)
 				info->clock = (int)val;
 			else if (reg == info->m->rate_reg)
 				info->rate = (int)val;
+			if (s != NULL) {
+				if (reg == FF802USB_REG_DSP_LOAD)
+					__atomic_store_n(&s->hw_dsp_load, (uint32_t)val,
+							 __ATOMIC_RELAXED);
+				else if (reg == FF802USB_REG_SYNC_STATUS)
+					__atomic_store_n(&s->hw_sync_status, (uint32_t)val,
+							 __ATOMIC_RELAXED);
+				push_hw_event(s, (uint32_t)reg, val, OFM_HW_EV_REG);
+			}
+			if (info->dev != NULL)
+				handle_hw_reg_report(info->dev, s, reg, val);
 		}
 	} else if (subid >= 1 && subid <= 5) {
 		info->level_packets++;
-		levels(info->m, subid, p, n_words, s);
+		if (s != NULL)
+			levels(info->m, subid, p, n_words, s);
 	}
 	return subid;
+}
+
+int ffusb_feed_sysex(void *h, const uint8_t *msg, size_t len, struct ofm_shm *s)
+{
+	struct ff802usb *f = h;
+	return ff802usb_handle_sysex(msg, len, &f->info, s);
 }
 
 void ff802usb_rx_feed(struct ff802usb_rx *rx, const uint8_t *data, size_t len,
@@ -247,33 +558,9 @@ long ff802usb_proc_avail(const char *text, int sub)
 
 /* ---------- ALSA sequencer ---------- */
 
-struct ff802usb {
-	const struct ffusb_model *m;
-	int fd;
-	struct snd_seq_addr me, dev;
-	int card;
-	int sub;                    /* the control port's rawmidi substream */
-	char dev_name[64];
-
-	struct ff802usb_rx rx;
-	struct ff802usb_info info;
-	unsigned int seen_levels;
-	struct timespec last_levels;
-	struct timespec last_reply;  /* the unit's last SysEx, or when the port was opened */
-	struct timespec clock_written;   /* when the clock source was last set, for a fresh dump */
-	bool clock_dump_due;
-	unsigned int serial;
-
-	long budget;                /* bytes this sync may still send */
-	uint32_t sent_gain[OFM_N_OUT][OFM_N_SRC];   /* encoded, or UNSENT */
-	uint32_t sent_vol[OFM_N_OUT];
-	uint32_t sent_cmd[OFM_N_DEV_CMD];
-	int routes;
-};
-
 static int seq_write_sysex(struct ff802usb *f, const uint8_t *msg, size_t len)
 {
-	uint8_t buf[sizeof(struct snd_seq_event) + 64];
+	uint8_t buf[sizeof(struct snd_seq_event) + 256];
 	struct snd_seq_event ev = {
 		.type = SNDRV_SEQ_EVENT_SYSEX,
 		.flags = SNDRV_SEQ_EVENT_LENGTH_VARIABLE,
@@ -286,17 +573,26 @@ static int seq_write_sysex(struct ff802usb *f, const uint8_t *msg, size_t len)
 	ev.data.ext.len = (unsigned int)len;
 	memcpy(buf, &ev, sizeof(ev));
 	memcpy(buf + sizeof(ev), msg, len);
-	for (;;) {
+	for (int tries = 0; ; tries++) {
 		ssize_t n = write(f->fd, buf, sizeof(ev) + len);
-		if (n >= 0)
+		if (n >= 0) {
+			if (f->cached_room_valid)
+				f->cached_room -= (long)len;
 			return 0;
+		}
 		if (errno == EINTR)
 			continue;
+		f->cached_room_valid = false;
 		if (errno != EAGAIN)
 			return -errno;
+		if (tries >= 1)
+			return -EAGAIN;
 		struct pollfd p = { .fd = f->fd, .events = POLLOUT };
-		if (poll(&p, 1, WRITE_TIMEOUT_MS) <= 0)
-			return -ETIMEDOUT;
+		int pr = poll(&p, 1, WRITE_TIMEOUT_MS);
+		if (pr < 0 && errno != EINTR)
+			return -errno;
+		if (pr == 0)
+			return -EAGAIN;
 	}
 }
 
@@ -310,26 +606,38 @@ static int write_reg(struct ff802usb *f, uint32_t word)
 	return r;
 }
 
+int ffusb_request_dump(struct ff802usb *f)
+{
+	/* UCX II ignores 0x3e04=0x67cd unless host keep-alive 0x3f00 with odd parity is sent first. */
+	int r = write_reg(f, (uint32_t)FF802USB_REG_SERIAL << 16 | (f->serial++ & 0xf));
+	if (r == 0)
+		r = write_reg(f, f->m->dump);
+	return r;
+}
+
 /* Reads every event waiting on the sequencer and handles the SysEx in it. */
 static void seq_drain(struct ff802usb *f, struct ofm_shm *s)
 {
-	static uint8_t buf[16384];
+	if (f->fd < 0)
+		return;
 	for (;;) {
-		ssize_t n = read(f->fd, buf, sizeof(buf));
+		ssize_t n = read(f->fd, f->drain_buf, sizeof(f->drain_buf));
 		if (n <= 0)
 			return;
 		size_t off = 0;
 		while (off + sizeof(struct snd_seq_event) <= (size_t)n) {
 			struct snd_seq_event ev;
-			memcpy(&ev, buf + off, sizeof(ev));
+			memcpy(&ev, f->drain_buf + off, sizeof(ev));
 			off += sizeof(ev);
 			if ((ev.flags & SNDRV_SEQ_EVENT_LENGTH_MASK) != SNDRV_SEQ_EVENT_LENGTH_VARIABLE)
 				continue;
 			size_t len = ev.data.ext.len & ~SEQ_EXT_MASK;
 			if (off + len > (size_t)n)
 				return;
-			if (ev.type == SNDRV_SEQ_EVENT_SYSEX && ev.source.client == f->dev.client)
-				ff802usb_rx_feed(&f->rx, buf + off, len, &f->info, s);
+			if (ev.type == SNDRV_SEQ_EVENT_SYSEX &&
+			    ev.source.client == f->dev.client &&
+			    ev.source.port == f->dev.port)
+				ff802usb_rx_feed(&f->rx, f->drain_buf + off, len, &f->info, s);
 			/* variable data is padded to whole event cells */
 			off += (len + sizeof(ev) - 1) / sizeof(ev) * sizeof(ev);
 		}
@@ -415,17 +723,63 @@ static long output_room(struct ff802usb *f)
 	char path[64], text[4096];
 	if (f->card < 0)
 		return DEFAULT_BUDGET;
+	if (f->cached_room_valid && f->cached_room >= ROOM_CACHE_MIN &&
+	    ms_since(&f->cached_room_ts) < ROOM_CACHE_MAX_MS)
+		return f->cached_room;
 	snprintf(path, sizeof(path), "/proc/asound/card%d/midi0", f->card);
 	int fd = open(path, O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
+	if (fd < 0) {
+		f->cached_room_valid = false;
 		return DEFAULT_BUDGET;
+	}
+	ssize_t n = read(fd, text, sizeof(text) - 1);
+	close(fd);
+	if (n <= 0) {
+		f->cached_room_valid = false;
+		return DEFAULT_BUDGET;
+	}
+	text[n] = '\0';
+	long avail = ff802usb_proc_avail(text, f->sub);
+	if (avail < 0) {
+		f->cached_room_valid = false;
+		return DEFAULT_BUDGET;
+	}
+	long room = avail - BUDGET_MARGIN;
+	f->cached_room = room;
+	clock_gettime(CLOCK_MONOTONIC, &f->cached_room_ts);
+	f->cached_room_valid = true;
+	return room;
+}
+
+static uint32_t read_proc_rate_file(const char *path)
+{
+	char text[4096];
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
 	ssize_t n = read(fd, text, sizeof(text) - 1);
 	close(fd);
 	if (n <= 0)
-		return DEFAULT_BUDGET;
+		return 0;
 	text[n] = '\0';
-	long avail = ff802usb_proc_avail(text, f->sub);
-	return avail < 0 ? DEFAULT_BUDGET : avail - BUDGET_MARGIN;
+	return ff802usb_proc_rate(text);
+}
+
+static uint32_t proc_card_rate(int card)
+{
+	char path[64];
+	if (card < 0)
+		return 0;
+	snprintf(path, sizeof(path), "/proc/asound/card%d/stream0", card);
+	uint32_t rate = read_proc_rate_file(path);
+	if (rate)
+		return rate;
+	snprintf(path, sizeof(path), "/proc/asound/card%d/pcm0p/sub0/hw_params", card);
+	rate = read_proc_rate_file(path);
+	if (rate)
+		return rate;
+	snprintf(path, sizeof(path), "/proc/asound/card%d/pcm0c/sub0/hw_params", card);
+	return read_proc_rate_file(path);
 }
 
 struct ffusb_port ffusb_port = { seq_write_sysex, output_room };
@@ -435,8 +789,16 @@ struct ffusb_port ffusb_port = { seq_write_sysex, output_room };
 static void forget_sent(struct ff802usb *f)
 {
 	memset(f->sent_gain, 0xff, sizeof(f->sent_gain));
+	memset(f->shm_gain, 0xff, sizeof(f->shm_gain));
 	memset(f->sent_vol, 0xff, sizeof(f->sent_vol));
+	memset(f->shm_vol, 0xff, sizeof(f->shm_vol));
+	memset(f->sent_mute, 0xff, sizeof(f->sent_mute));
+	memset(f->shm_mute, 0xff, sizeof(f->shm_mute));
 	memset(f->sent_cmd, 0, sizeof(f->sent_cmd));
+	memset(f->shm_cmd, 0, sizeof(f->shm_cmd));
+	memset(f->sent_map_head, 0xff, sizeof(f->sent_map_head));
+	f->sent_map_dirty = false;
+	f->sent_cc_mix = UNSENT;
 	f->routes = 0;
 }
 
@@ -447,6 +809,9 @@ static void *create_model(const struct ffusb_model *m)
 		return NULL;
 	f->m = m;
 	f->fd = -1;
+	f->card = -1;
+	f->info = (struct ff802usb_info){ .m = m, .clock = -1, .rate = -1, .dev = f };
+	memset(f->snap_map_head, 0xff, sizeof(f->snap_map_head));
 	forget_sent(f);
 	return f;
 }
@@ -487,6 +852,12 @@ static void close_dev(void *h)
 	if (f->fd >= 0)
 		close(f->fd);   /* closing the client drops its port and subscriptions */
 	f->fd = -1;
+	f->card = -1;
+	f->clock_dump_due = false;
+	f->pending_mix = false;
+	f->pending_cmd = false;
+	f->snap_cmd_valid = false;
+	f->cached_room_valid = false;
 	forget_sent(f);
 }
 
@@ -556,19 +927,26 @@ static int open_dev(void *h)
 	}
 
 	memset(&f->rx, 0, sizeof(f->rx));
-	f->info = (struct ff802usb_info){ .m = f->m, .clock = -1, .rate = -1 };
+	f->info = (struct ff802usb_info){ .m = f->m, .clock = -1, .rate = -1, .dev = f };
 	f->seen_levels = 0;
+	f->clock_dump_due = false;
+	f->pending_mix = false;
+	f->pending_cmd = false;
+	f->snap_cmd_valid = false;
+	f->cached_room_valid = false;
+	f->serial = 0;
 	clock_gettime(CLOCK_MONOTONIC, &f->last_levels);
 	f->last_reply = f->last_levels;
 	forget_sent(f);
-	/* ask for every register, for the clock source and sample rate */
-	f->budget = FF802USB_MSG_LEN;
-	write_reg(f, f->m->dump);
+	/* wake the control port with keep-alive 0x3f00 before requesting the register dump */
+	f->budget = 2 * FF802USB_MSG_LEN;
+	ffusb_request_dump(f);
 	return DFU_STATE_NO_REPLY;   /* open; ACTIVE once the unit has answered (link_state) */
 
 fail:
 	close(f->fd);
 	f->fd = -1;
+	f->card = -1;
 	return state;
 }
 
@@ -613,7 +991,8 @@ static int status(void *h, struct ofm_shm *s, bool *reset)
 		return -ENODEV;
 	if (link_state(f) < 0)
 		return -ENODATA;
-	s->rate = f->info.rate >= 0 ? ff802usb_rate((unsigned int)f->info.rate) : 0;
+	s->rate = f->info.rate >= 0 ? ff802usb_rate((unsigned int)f->info.rate)
+				    : proc_card_rate(f->card);
 	s->dev_status = f->info.rate >= 0 && f->info.clock >= 0
 		? FF802USB_STATUS_VALID | (uint32_t)(f->info.rate & 0xff) << 8 |
 		  (uint32_t)(f->info.clock & 0xff)
@@ -622,53 +1001,320 @@ static int status(void *h, struct ofm_shm *s, bool *reset)
 	return 0;
 }
 
+/* ---------- batched sync ---------- */
+
+struct ffusb_batch {
+	uint32_t words[FF802USB_BATCH_MAX];
+	uint32_t *sent_dst[FF802USB_BATCH_MAX];
+	uint32_t *shm_dst[FF802USB_BATCH_MAX];
+	uint32_t val[FF802USB_BATCH_MAX];
+	bool is_clock[FF802USB_BATCH_MAX];
+	size_t n;
+};
+
+static int batch_flush(struct ff802usb *f, struct ffusb_batch *b)
+{
+	if (b->n == 0)
+		return 0;
+	uint8_t msg[FF802USB_BATCH_LEN(FF802USB_BATCH_MAX)];
+	size_t len = ff802usb_reg_batch_msg(b->words, b->n, msg, sizeof(msg));
+	int r = ffusb_port.write(f, msg, len);
+	if (r < 0) {
+		if (r == -EAGAIN)
+			b->n = 0;
+		return r;
+	}
+	f->budget -= (long)len;
+	for (size_t i = 0; i < b->n; i++) {
+		if (b->sent_dst[i]) {
+			*b->sent_dst[i] = b->val[i];
+			if (b->sent_dst[i] >= f->sent_cmd &&
+			    b->sent_dst[i] < f->sent_cmd + OFM_N_DEV_CMD)
+				f->sent_map_dirty = true;
+		}
+		if (b->shm_dst[i])
+			*b->shm_dst[i] = b->val[i];
+		if (b->is_clock[i]) {
+			clock_gettime(CLOCK_MONOTONIC, &f->clock_written);
+			f->clock_dump_due = true;
+		}
+	}
+	b->n = 0;
+	return 0;
+}
+
+static int batch_push(struct ff802usb *f, struct ffusb_batch *b, uint32_t word,
+		      uint32_t *sent_dst, uint32_t *shm_dst, uint32_t val,
+		      bool is_clock, bool *room)
+{
+	if (!*room)
+		return 0;
+	if (b->n == FF802USB_BATCH_MAX) {
+		int r = batch_flush(f, b);
+		if (r == -EAGAIN) {
+			*room = false;
+			return 0;
+		}
+		if (r < 0)
+			return r;
+	}
+	if (f->budget < (long)FF802USB_BATCH_LEN(b->n + 1)) {
+		*room = false;
+		return 0;
+	}
+	b->words[b->n] = word;
+	b->sent_dst[b->n] = sent_dst;
+	b->shm_dst[b->n] = shm_dst;
+	b->val[b->n] = val;
+	b->is_clock[b->n] = is_clock;
+	b->n++;
+	return 0;
+}
+
+static bool is_out_mute_reg(const struct ffusb_model *m, unsigned int reg)
+{
+	if (!m->out_mute_reg || reg < m->out_mute_reg)
+		return false;
+	unsigned int diff = reg - m->out_mute_reg;
+	return diff % m->vol_step == 0 && (int)(diff / m->vol_step) < m->n_out;
+}
+
+static bool snapshot_mix(struct ff802usb *f, const struct ofm_shm *s, uint32_t *seq_out)
+{
+	const struct ffusb_model *m = f->m;
+	int n_src = m->n_src_in + m->n_out;
+	for (int tries = 0; tries < SEQLOCK_TRIES; tries++) {
+		uint32_t s1 = __atomic_load_n(&s->matrix_seq, __ATOMIC_ACQUIRE);
+		if (s1 & 1u) {
+			sched_yield();
+			continue;
+		}
+		for (int o = 0; o < m->n_out; o++) {
+			f->snap_out_gain[o] = s->out_gain[o];
+			for (int k = 0; k < n_src; k++) {
+				int shm_source = k < m->n_src_in ? k : OFM_N_IN + k - m->n_src_in;
+				f->snap_gain[o][k] = s->gain[o][shm_source];
+			}
+		}
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		uint32_t s2 = __atomic_load_n(&s->matrix_seq, __ATOMIC_ACQUIRE);
+		if (s1 == s2) {
+			*seq_out = s1;
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool snapshot_cmd(struct ff802usb *f, const struct ofm_shm *s, uint32_t *seq_out)
+{
+	return snapshot_cmd_tries(f, s, seq_out, SEQLOCK_TRIES);
+}
+
 static int sync_mix(void *h, struct ofm_shm *s, bool full)
 {
 	struct ff802usb *f = h;
 	const struct ffusb_model *m = f->m;
 	int r, routes = 0;
 
-	if (full)
+	uint32_t mseq = __atomic_load_n(&s->matrix_seq, __ATOMIC_ACQUIRE);
+	uint32_t dseq = __atomic_load_n(&s->dev_seq, __ATOMIC_ACQUIRE);
+
+	if (full) {
 		forget_sent(f);
-	long budget = f->budget = ffusb_port.room(f);
+		f->pending_mix = !m->cc_mix_reg || mseq != 0;
+		f->pending_cmd = !m->cc_mix_reg || dseq != 0;
+	}
+
+	/* On UCX II (cc_mix_reg != 0), matrix_seq == 0 && dev_seq == 0 means no saved matrix.bin
+	 * was loaded and the GUI has not written any mix or settings yet. Switch the unit into
+	 * TotalMix mode (REG_CC_MIX = 0) without overwriting its existing hardware mix or
+	 * channel settings. */
+	if (m->cc_mix_reg && mseq == 0 && dseq == 0) {
+		f->pending_mix = false;
+		f->pending_cmd = false;
+		if (f->sent_cc_mix == 0)
+			return 0;
+		long budget = ffusb_port.room(f);
+		if (budget > MAX_TICK_BUDGET)
+			budget = MAX_TICK_BUDGET;
+		f->budget = budget;
+		bool room = true;
+		struct ffusb_batch b = { 0 };
+		if ((r = batch_push(f, &b, (uint32_t)m->cc_mix_reg << 16,
+				    &f->sent_cc_mix, NULL, 0, false, &room)) < 0)
+			return r;
+		if ((r = batch_flush(f, &b)) < 0)
+			return r == -EAGAIN ? 0 : r;
+		if (!room && f->budget < budget)
+			clock_gettime(CLOCK_MONOTONIC, &f->last_reply);
+		return 0;
+	}
+
+	bool need_mix = f->pending_mix || mseq != f->last_matrix_seq;
+	bool need_cmd = f->pending_cmd || dseq != f->last_dev_seq;
+	if (!need_mix && !need_cmd)
+		return 0;
+
+	if (need_mix)
+		f->pending_mix = true;
+	if (need_cmd)
+		f->pending_cmd = true;
+
+	uint32_t snap_mseq = f->last_matrix_seq;
+	uint32_t snap_dseq = f->last_dev_seq;
+	bool mix_ok = need_mix && snapshot_mix(f, s, &snap_mseq);
+	bool cmd_ok = need_cmd && snapshot_cmd(f, s, &snap_dseq);
+	if (!mix_ok && !cmd_ok)
+		return 0;
+
+	long budget = ffusb_port.room(f);
+	if (budget > MAX_TICK_BUDGET)
+		budget = MAX_TICK_BUDGET;
+	f->budget = budget;
 	bool room = true;
+	struct ffusb_batch b = { 0 };
+
+	if (m->cc_mix_reg && f->sent_cc_mix != 0) {
+		if ((r = batch_push(f, &b, (uint32_t)m->cc_mix_reg << 16,
+				    &f->sent_cc_mix, NULL, 0, false, &room)) < 0)
+			return r;
+	}
 
 	/* the mix first, it's what is heard; then the channel settings */
-	int n_src = m->n_src_in + m->n_out;
-	for (int o = 0; o < m->n_out; o++) {
-		bool muted = !(s->out_gain[o] > 0.0f);   /* volume only goes down to -65 dB */
-		for (int k = 0; k < n_src; k++) {
-			int shm_source = k < m->n_src_in ? k : OFM_N_IN + k - m->n_src_in;
-			float lin = muted ? 0.0f : s->gain[o][shm_source];
-			uint32_t g = ffusb_mix_cmd(m, o, k, lin);
-			if (lin > 0.0f)
-				routes++;
-			if (g == f->sent_gain[o][k] || !(room = room && f->budget >= FF802USB_MSG_LEN))
+	if (mix_ok) {
+		int n_src = m->n_src_in + m->n_out;
+		for (int o = 0; o < m->n_out; o++) {
+			bool muted = !(f->snap_out_gain[o] > 0.0f);
+			if (m->out_mute_reg) {
+				uint32_t mv = muted ? 1u : 0u;
+				if (muted && mv != f->shm_mute[o]) {
+					if (mv == f->sent_mute[o]) {
+						f->shm_mute[o] = mv;
+					} else if ((r = batch_push(f, &b,
+								   ffusb_out_mute_cmd(m, o, true),
+								   &f->sent_mute[o], &f->shm_mute[o],
+								   mv, false, &room)) < 0) {
+						return r;
+					}
+				}
+				for (int k = 0; k < n_src; k++) {
+					float lin = f->snap_gain[o][k];
+					if (!muted && lin > 0.0f)
+						routes++;
+					uint32_t g = ffusb_mix_cmd(m, o, k, lin);
+					if (g == f->shm_gain[o][k])
+						continue;
+					if (g == f->sent_gain[o][k]) {
+						f->shm_gain[o][k] = g;
+						continue;
+					}
+					if ((r = batch_push(f, &b, g, &f->sent_gain[o][k],
+							    &f->shm_gain[o][k], g, false, &room)) < 0)
+						return r;
+				}
+				if (!muted) {
+					uint32_t v = (uint16_t)ff802_out_vol(f->snap_out_gain[o]);
+					bool unmuting = mv != f->shm_mute[o] && mv != f->sent_mute[o];
+					if (v != f->shm_vol[o] || (unmuting && v != f->sent_vol[o])) {
+						if (v == f->sent_vol[o]) {
+							f->shm_vol[o] = v;
+						} else if ((r = batch_push(f, &b,
+									   ffusb_vol_cmd(m, o, (int16_t)v),
+									   &f->sent_vol[o], &f->shm_vol[o],
+									   v, false, &room)) < 0) {
+							return r;
+						}
+					}
+					if (mv != f->shm_mute[o]) {
+						if (mv == f->sent_mute[o]) {
+							f->shm_mute[o] = mv;
+						} else if ((r = batch_push(f, &b,
+									   ffusb_out_mute_cmd(m, o, false),
+									   &f->sent_mute[o], &f->shm_mute[o],
+									   mv, false, &room)) < 0) {
+							return r;
+						}
+					}
+				}
+			} else {
+				for (int k = 0; k < n_src; k++) {
+					float lin = muted ? 0.0f : f->snap_gain[o][k];
+					if (lin > 0.0f)
+						routes++;
+					uint32_t g = ffusb_mix_cmd(m, o, k, lin);
+					if (g == f->shm_gain[o][k])
+						continue;
+					if (g == f->sent_gain[o][k]) {
+						f->shm_gain[o][k] = g;
+						continue;
+					}
+					if ((r = batch_push(f, &b, g, &f->sent_gain[o][k],
+							    &f->shm_gain[o][k], g, false, &room)) < 0)
+						return r;
+				}
+				uint32_t v = (uint16_t)ff802_out_vol(f->snap_out_gain[o]);
+				if (v != f->shm_vol[o]) {
+					if (v == f->sent_vol[o]) {
+						f->shm_vol[o] = v;
+					} else if ((r = batch_push(f, &b,
+								   ffusb_vol_cmd(m, o, (int16_t)v),
+								   &f->sent_vol[o], &f->shm_vol[o],
+								   v, false, &room)) < 0) {
+						return r;
+					}
+				}
+			}
+		}
+		f->routes = routes;
+	}
+	bool mix_done = mix_ok && room;
+
+	if (cmd_ok && room) {
+		for (int i = 0; i < OFM_N_DEV_CMD && room; i++) {
+			uint32_t c = f->snap_cmd[i];
+			if (c == 0) {
+				f->shm_cmd[i] = 0;
 				continue;
-			if ((r = write_reg(f, g)) < 0)
+			}
+			unsigned int reg = (c >> 16) & 0x7fff;
+			uint32_t pc = ff802_parity(c);
+			if (is_out_mute_reg(m, reg) ||
+			    (m->cc_mix_reg && reg == m->cc_mix_reg && (c & 0xffff) == 0)) {
+				f->shm_cmd[i] = pc;
+				f->sent_cmd[i] = pc;
+				f->sent_map_dirty = true;
+				continue;
+			}
+			if (pc == f->shm_cmd[i])
+				continue;
+			if (pc == f->sent_cmd[i]) {
+				f->shm_cmd[i] = pc;
+				continue;
+			}
+			if ((r = batch_push(f, &b, c, &f->sent_cmd[i], &f->shm_cmd[i], pc,
+					    reg == m->clock_reg, &room)) < 0)
 				return r;
-			f->sent_gain[o][k] = g;
-		}
-		uint32_t v = (uint16_t)ff802_out_vol(s->out_gain[o]);
-		if (v != f->sent_vol[o] && (room = room && f->budget >= FF802USB_MSG_LEN)) {
-			if ((r = write_reg(f, ffusb_vol_cmd(m, o, (int16_t)v))) < 0)
-				return r;
-			f->sent_vol[o] = v;
 		}
 	}
-	for (int i = 0; i < OFM_N_DEV_CMD; i++) {
-		uint32_t c = s->dev_cmd[i];
-		if (c == 0 || c == f->sent_cmd[i] || !(room = room && f->budget >= FF802USB_MSG_LEN))
-			continue;
-		if ((r = write_reg(f, c)) < 0)
+	bool cmd_done = cmd_ok && room;
+
+	if ((r = batch_flush(f, &b)) < 0) {
+		if (r == -EAGAIN)
+			room = false;
+		else
 			return r;
-		f->sent_cmd[i] = c;
-		if (((c >> 16) & 0x7fff) == m->clock_reg) {
-			clock_gettime(CLOCK_MONOTONIC, &f->clock_written);
-			f->clock_dump_due = true;
-		}
 	}
-	f->routes = routes;
+
+	if (mix_done && room) {
+		f->pending_mix = false;
+		f->last_matrix_seq = snap_mseq;
+	}
+	if (cmd_done && room) {
+		f->pending_cmd = false;
+		f->last_dev_seq = snap_dseq;
+	}
+
 	/* more to send and the port is taking it: the unit's replies wait behind that, so this
 	 * is not silence yet */
 	if (!room && f->budget < budget)
@@ -693,22 +1339,29 @@ static int meters(void *h, struct ofm_shm *s)
 		clock_gettime(CLOCK_MONOTONIC, &f->last_levels);
 	}
 
+	long avail = ffusb_port.room(f);
+
 	/* the unit does not announce a clock source change, so read it back once it has settled
 	 * (and not just from the dump at open, which comes before the source is set) */
-	if (f->clock_dump_due && ms_since(&f->clock_written) > CLOCK_READBACK_MS) {
+	if (f->clock_dump_due && ms_since(&f->clock_written) > CLOCK_READBACK_MS &&
+	    avail >= 2 * FF802USB_MSG_LEN) {
 		f->clock_dump_due = false;
-		f->budget = FF802USB_MSG_LEN;
-		write_reg(f, f->m->dump);
+		f->budget = avail;
+		if (ffusb_request_dump(f) == 0)
+			avail = f->budget;
 	}
 
 	/* keep-alive and the next level request, as TotalMix for iPad and oscmix send them */
 	uint8_t req[] = { 0xf0, 0x00, 0x20, 0x0d, 0x10, 0x02, 0xf7 };
-	int r = ffusb_port.write(f, req, sizeof(req));
-	if (r == 0) {
-		f->budget = FF802USB_MSG_LEN;
-		r = write_reg(f, (uint32_t)FF802USB_REG_SERIAL << 16 | (f->serial++ & 0xf));
+	int r = 0;
+	if (avail >= (long)(sizeof(req) + FF802USB_MSG_LEN)) {
+		r = ffusb_port.write(f, req, sizeof(req));
+		if (r == 0) {
+			f->budget = avail - (long)sizeof(req);
+			r = write_reg(f, (uint32_t)FF802USB_REG_SERIAL << 16 | (f->serial++ & 0xf));
+		}
 	}
-	if (r < 0)
+	if (r < 0 && r != -EAGAIN)
 		return r;
 	return ms_since(&f->last_levels) < LEVELS_TIMEOUT_MS ? 0 : -ETIMEDOUT;
 }

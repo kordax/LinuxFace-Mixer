@@ -48,11 +48,33 @@ struct ofm_backend {
 	bool (*answered)(void *h);
 };
 
-/* Max-hold for the shared-memory peak meters. */
+typedef uint32_t __attribute__((__may_alias__)) ofm_u32_alias;
+
+/* Atomic max-hold for the shared-memory peak meters: CAS on the uint32 bit-pattern so a
+ * concurrent meter clear from the GUI never drops newly raised peaks. */
 static inline void raise_peak(float *dst, float v)
 {
-	if (v > *dst)
-		*dst = v;
+	if (!(v > 0.0f))
+		return;
+	uint32_t want;
+	memcpy(&want, &v, sizeof(want));
+	ofm_u32_alias *p = (ofm_u32_alias *)dst;
+	uint32_t cur = __atomic_load_n(p, __ATOMIC_RELAXED);
+	for (;;) {
+		float cur_f;
+		memcpy(&cur_f, &cur, sizeof(cur_f));
+		if (cur_f >= v)
+			return;
+		if (__atomic_compare_exchange_n(p, &cur, want, true,
+						__ATOMIC_RELAXED, __ATOMIC_RELAXED))
+			return;
+	}
+}
+
+/* Atomic max-hold for the shared-memory over counters. */
+static inline void raise_over(float *dst, float v)
+{
+	raise_peak(dst, v);
 }
 
 /* True if an ALSA card name starts with prefix as a whole name: "RME AIO" matches "RME AIO" and

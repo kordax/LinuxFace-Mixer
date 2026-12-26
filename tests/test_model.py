@@ -95,10 +95,15 @@ class TaperTest(unittest.TestCase):
             self.assertAlmostEqual(m.pos2db(m.db2pos(db)), db, places=9)
 
     def test_ends(self):
+        self.assertEqual(m.TAPER[0][1], m.FADER_MIN_DB)
         self.assertEqual(m.pos2db(0.0), m.NEG_INF)
         self.assertEqual(m.db2pos(m.NEG_INF), 0.0)
         self.assertEqual(m.db2pos(None), 0.0)
+        self.assertEqual(m.db2pos(m.FADER_MIN_DB - 1.0), 0.0)
         self.assertAlmostEqual(m.pos2db(1.0), m.FADER_MAX_DB)
+        # Dragging down never lands below FADER_MIN_DB (-80 dB)
+        for p in (0.001, 0.002, 0.005, 0.01, 0.02):
+            self.assertGreaterEqual(m.pos2db(p), m.FADER_MIN_DB)
 
 
 class TypedLevelTest(unittest.TestCase):
@@ -348,18 +353,22 @@ class StereoLinkTest(unittest.TestCase):
         m.set_stereo(st, "in", 4, True)
         st["selected"] = 16
         m.set_strip_db(st, "in:4", -3.0)                    # the level into the phones
-        st["sends"]["in"][4][2][1] = st["sends"]["in"][5][2][1] = 0.4      # a balance
+        st["sends"]["in"][4][2] = [-6.0, 0.4]
+        st["sends"]["in"][5][2] = [-6.0, 0.4]               # a balance
         linked = m.compute_matrix(st)
         m.set_stereo(st, "in", 4, False)
         self.assertEqual(st["mute"], self.before["mute"])   # the right channel is muted again
         st["mute"]["in"][5] = False
         for c, pan in ((4, -1.0), (5, 1.0)):
             self.assertEqual(st["sends"]["in"][c][16], [-3.0, pan])
-            self.assertEqual(st["sends"]["in"][c][2], [self.before["sends"]["in"][4][2][0], pan])
-        # the phones hear what they heard while it was linked
-        for o in (32, 33):
+        # Balance 0.4 folded into L (-6 + 20*log10(0.6) = -10.44 dB) and R (-6.0 dB)
+        self.assertEqual(st["sends"]["in"][4][2], [round(-6.0 + m.lin2db(0.6), 2), -1.0])
+        self.assertEqual(st["sends"]["in"][5][2], [-6.0, 1.0])
+        # both phones and the balanced submix hear what they heard while linked
+        after = m.compute_matrix(st)
+        for o in (4, 5, 32, 33):
             for c in (4, 5):
-                self.assertAlmostEqual(gain(m.compute_matrix(st), o, c), gain(linked, o, c))
+                self.assertAlmostEqual(gain(after, o, c), gain(linked, o, c), places=3)
         # every other submix is as it was before the link
         for p in set(range(m.N_PAIRS)) - {2, 16}:
             for c in (4, 5):
@@ -383,11 +392,14 @@ class StereoLinkTest(unittest.TestCase):
     def test_a_pair_with_nothing_kept_unlinks_hard_left_and_right(self):
         st = self.st                                        # playback pairs start linked
         st["sends"]["play"][0][3], st["sends"]["play"][1][3] = [-9.0, 0.5], [-9.0, 0.5]
+        st["sends"]["play"][0][4], st["sends"]["play"][1][4] = [-9.0, 1.0], [-9.0, 1.0]
         m.set_stereo(st, "play", 0, False)
         self.assertEqual(st["sends"]["play"][0][0], [0.0, -1.0])
         self.assertEqual(st["sends"]["play"][1][0], [0.0, 1.0])
         self.assertEqual((st["sends"]["play"][0][3], st["sends"]["play"][1][3]),
-                         ([-9.0, -1.0], [-9.0, 1.0]))
+                         ([round(-9.0 + m.lin2db(0.5), 2), -1.0], [-9.0, 1.0]))
+        self.assertEqual((st["sends"]["play"][0][4], st["sends"]["play"][1][4]),
+                         ([None, -1.0], [-9.0, 1.0]))
         # and one from a version that kept nothing
         old = copy.deepcopy(self.before)
         old["stereo"]["in"][2] = True
@@ -523,14 +535,18 @@ class CheckedMixTest(unittest.TestCase):
         mix = m.extract_mix(m.default_state())
         mix["sends"]["in"][0][0] = [500, 9]
         mix["sends"]["in"][1][0] = [-200.0, -9.0]
+        mix["sends"]["in"][3][0] = [m.FADER_MIN_DB, 0.0]
         mix["out"][0]["gain"] = 40.0
+        mix["out"][2]["gain"] = m.FADER_MIN_DB - 0.5
         mix["sends"]["in"][2][0] = [m.NEG_INF, 0.0]        # -inf is off, as None is
         mix["out"][1]["gain"] = m.NEG_INF
         checked = m.checked_mix(mix)
         self.assertEqual(checked["sends"]["in"][2][0], [None, 0.0])
         self.assertIsNone(checked["out"][1]["gain"])
+        self.assertIsNone(checked["out"][2]["gain"])
         self.assertEqual(checked["sends"]["in"][0][0], [m.FADER_MAX_DB, 1.0])
-        self.assertEqual(checked["sends"]["in"][1][0], [-200.0, -1.0])
+        self.assertEqual(checked["sends"]["in"][1][0], [None, -1.0])
+        self.assertEqual(checked["sends"]["in"][3][0], [m.FADER_MIN_DB, 0.0])
         self.assertEqual(checked["out"][0]["gain"], m.FADER_MAX_DB)
 
     def test_longer_lists_are_cut(self):
@@ -750,6 +766,30 @@ class MissingChannelsTest(unittest.TestCase):
         m.set_strip_db(st, "in:0", 0.0)
         self.assertEqual(m.group_follow(st, "in:0", m.NEG_INF, 0.0), {})
         self.assertEqual(st["sends"]["in"][2][0], [None, 0.0])
+
+    def test_clear_sends_outside_turns_off_emptied_mute_groups(self):
+        have = {"in": {0, 1}, "play": {0, 1}, "out": {0, 1}}
+        st = m.default_state(0)
+        m.set_mute_group(st, "in:8", 0, 1)
+        m.set_mute_group(st, "in:0", 0, 2)
+        st["mute_groups"][0]["on"] = True
+        st["mute_groups"][1]["on"] = True
+        m.clear_sends_outside(st, have.__getitem__)
+        self.assertEqual(st["mute_groups"][0], {"on": False, "sends": []})
+        self.assertEqual(st["mute_groups"][1], {"on": True, "sends": [["in:0", 0]]})
+
+    def test_trim_sends_ignores_hidden_unlinked_sends_that_are_off_on_linked_strip(self):
+        st = m.default_state(4)
+        st["sends"]["in"][0][2] = [None, 0.0]
+        st["sends"]["in"][1][2] = [-12.0, 0.0]      # hidden right-channel send on submix 2
+        st["sends"]["in"][0][4] = [-6.0, 0.0]
+        st["sends"]["in"][1][4] = [-6.0, 0.0]
+        m.set_stereo(st, "in", 0, True)
+        m.set_strip_db(st, "in:0", -2.0)
+        m.trim_sends(st, "in:0", -6.0, -2.0)
+        m.set_stereo(st, "in", 0, False)
+        self.assertEqual(st["sends"]["in"][1][2], [-12.0, 0.0])     # untouched!
+        self.assertEqual(st["sends"]["in"][0][4], [-2.0, 0.0])
 
 
 class LabelTest(unittest.TestCase):

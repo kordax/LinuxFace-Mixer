@@ -6,46 +6,95 @@ The panels edit st["hw"]["fx"] in place (see fx.py) and emit changed(). Channel 
 and Room EQ open in separate windows. Reverb / Echo opens at the end of the outputs row, except
 on the UFX family, where Reverb and Delay have separate windows.
 """
+import inspect
 import math
 
 from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QBoxLayout, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea,
-    QSizePolicy, QToolButton, QVBoxLayout, QWidget,
+    QBoxLayout, QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
+    QScrollArea, QSizePolicy, QToolButton, QVBoxLayout, QWidget,
 )
 
-from . import fx
+from . import fx, theme
 from .model import parse_db
-from .theme import CYAN, DIM, HAIR, MONO, SANS, TEXT, font, px
+from .theme import CYAN, MONO, SANS, TEXT, font, px
 from .wheel import Wheel
 from .widgets import LevelEdit, label_style
+
+
+def _accepts_rate(fn):
+    try:
+        return "rate" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _eq_filters(ch, model, rate):
+    return (fx.eq_filters(ch, model, rate=rate) if _accepts_rate(fx.eq_filters)
+            else fx.eq_filters(ch, model))
+
+
+def _room_filters(room, model, rate):
+    return (fx.room_filters(room, model, rate=rate) if _accepts_rate(fx.room_filters)
+            else fx.room_filters(room, model))
+
+
+def _response(filters, freqs, rate):
+    return (fx.response(filters, freqs, rate=rate) if _accepts_rate(fx.response)
+            else fx.response(filters, freqs))
+
+def _qrgba(hex_color, alpha):
+    """Build a QColor from a hex color (or QColor) and alpha in [0, 1] or [0, 255]."""
+    col = QColor(hex_color)
+    a = float(alpha)
+    if a > 1.0:
+        a = min(1.0, a / 255.0)
+    col.setAlphaF(max(0.0, min(1.0, a)))
+    return col
+
 
 COMPRESSOR_COLOR = QColor("#ff666c")
 EXPANDER_COLOR = QColor("#61dc8b")
 DYNAMICS_COLOR = QColor("#4daeff")
 EQ_BAND_COLORS = (QColor("#ff666c"), QColor("#61dc8b"), QColor("#4daeff"))
-BOX_STYLE = ("QFrame#fxbox{background:rgba(255,255,255,0.02);"
-             "border:1px solid rgba(255,255,255,0.08);border-radius:6px}")
-PANEL_STYLE = "QWidget#fxpanel{background:#040e16}" + BOX_STYLE      # a window of its own
+
+
+def box_style():
+    spec = theme.current()
+    return (f"QFrame#fxbox{{background:{theme.hex_rgba(spec.text, 0.025)};"
+            f"border:1px solid {spec.hair};border-radius:{px(spec.radius_md)}px}}")
+
+
+def panel_style():
+    spec = theme.current()
+    return f"QWidget#fxpanel{{background:{spec.bg}}}" + box_style()
+
+
+BOX_STYLE = box_style()
+PANEL_STYLE = panel_style()      # a window of its own
 
 
 def docked_style():
     """In a row the panel is framed like the strips, and its sections' switches are square like
-    the strips' buttons: quiet when off, cyan when on."""
+    the strips' buttons: quiet when off, accent when on."""
+    spec = theme.current()
     return (
-        "QWidget#fxpanel{background:qlineargradient(y1:0,y2:1,stop:0 rgba(4,12,18,0.62),"
-        f"stop:0.7 rgba(4,12,18,0.93));border:1px solid {HAIR};border-radius:{px(6)}px}}"
-        "QWidget#fxpanel:focus{border-color:rgba(42,212,255,0.6)}" + BOX_STYLE +
-        "QFrame#fxbox QPushButton{background:#0a1821;color:#8aa3ab;"
-        f"border:1px solid rgba(255,255,255,0.09);border-radius:{px(3)}px;"
+        f"QWidget#fxpanel{{background:qlineargradient(y1:0,y2:1,"
+        f"stop:0 {theme.hex_rgba(spec.bg_elev, 0.62)},"
+        f"stop:0.7 {theme.hex_rgba(spec.bg_elev, 0.93)});"
+        f"border:1px solid {spec.hair};border-radius:{px(spec.radius_md)}px}}"
+        f"QWidget#fxpanel:focus{{border-color:{theme.accent_rgba(0.6)}}}" + box_style() +
+        f"QFrame#fxbox QPushButton{{background:{spec.well};color:{spec.soft};"
+        f"border:1px solid {spec.hair};border-radius:{px(spec.radius_sm)}px;"
         f"padding:{px(2)}px {px(9)}px;font-size:{px(10)}px;font-weight:600}}"
-        "QFrame#fxbox QPushButton:hover{border-color:rgba(255,255,255,0.3);color:white}"
-        "QFrame#fxbox QPushButton:checked{background:#2ad4ff;color:#021012;border-color:#2ad4ff}"
-        "QFrame#fxbox QPushButton:focus{border-color:rgba(42,212,255,0.8)}"
+        f"QFrame#fxbox QPushButton:hover{{border-color:{spec.hair_strong};color:{spec.text}}}"
+        f"QFrame#fxbox QPushButton:checked{{background:{spec.accent};color:{spec.accent_ink};"
+        f"border-color:{spec.accent}}}"
+        f"QFrame#fxbox QPushButton:focus{{border-color:{theme.accent_rgba(0.8)}}}"
         f"QFrame#fxbox QComboBox{{font-size:{px(11)}px;padding:{px(2)}px {px(6)}px}}"
-        f"QToolButton#fxclose{{border:none;color:{DIM.name()};font-size:{px(14)}px}}"
-        "QToolButton#fxclose:hover,QToolButton#fxclose:focus{color:white}")
+        f"QToolButton#fxclose{{border:none;color:{spec.dim};font-size:{px(14)}px}}"
+        f"QToolButton#fxclose:hover,QToolButton#fxclose:focus{{color:{spec.text}}}")
 
 
 def fmt_hz(v):
@@ -102,8 +151,8 @@ class ValueKnob(QWidget):
         value = self.fmt(self.value)
         if not value.endswith(self.unit):      # "1.5s" already says it
             value += f" {self.unit}"
-        self.setToolTip(f"{self.label}: {value}\nDrag or scroll (Shift: fine) · "
-                        "double-click: default · right-click: type a value")
+        self.setToolTip(f"{self.label}: {value}\nDrag or scroll (Shift/Ctrl: fine) · "
+                        "double-click, Alt-click or Home: default · right-click or Enter: type")
         self.setAccessibleName(f"{self.name} {value}")
 
     def set_value(self, v, emit=False):
@@ -119,32 +168,40 @@ class ValueKnob(QWidget):
     def mousePressEvent(self, e):
         if e.button() == Qt.RightButton:
             self._type_value()
-        elif e.modifiers() & Qt.ControlModifier:
-            self.set_value(self.default, True)
+        elif e.button() == Qt.LeftButton:
+            if e.modifiers() & Qt.AltModifier:
+                self.set_value(self.default, True)
+            else:
+                self._drag = (e.position().y(), self._pos(self.value))
         else:
-            self._drag = (e.position().y(), self._pos(self.value))
+            super().mousePressEvent(e)
 
     def mouseMoveEvent(self, e):
         if self._drag is None:
             return
-        scale = 0.15 if e.modifiers() & Qt.ShiftModifier else 1.0
+        scale = 0.15 if e.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier) else 1.0
         dy = self._drag[0] - e.position().y()
         self.set_value(self._val(self._drag[1] + dy / px(160) * scale), True)
 
     def mouseReleaseEvent(self, e):
-        self._drag = None
+        if e.button() == Qt.LeftButton:
+            self._drag = None
+        else:
+            super().mouseReleaseEvent(e)
 
     def mouseDoubleClickEvent(self, e):
         if e.button() == Qt.LeftButton:
             self.set_value(self.default, True)
+        else:
+            super().mouseDoubleClickEvent(e)
 
     def wheelEvent(self, e):
         n = self._wheel.steps(e)
         if n:
-            self.nudge(n, e.modifiers() & Qt.ShiftModifier)
+            self.nudge(n, bool(e.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier)))
 
     def keyPressEvent(self, e):
-        fine = e.modifiers() & Qt.ShiftModifier
+        fine = bool(e.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier))
         if e.key() in (Qt.Key_Up, Qt.Key_Right):
             self.nudge(1, fine)
         elif e.key() in (Qt.Key_Down, Qt.Key_Left):
@@ -198,37 +255,43 @@ class ValueKnob(QWidget):
         self.update()
 
     def paintEvent(self, e):
+        spec = theme.current()
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         on = self.isEnabled()
         w = self.width()
+        dim_col = QColor(spec.dim)
         p.setFont(font(SANS, 8, QFont.DemiBold))
         label_color = self.accent if self.accent != CYAN else TEXT
-        p.setPen(QColor(label_color if on else DIM).darker(100 if on else 140))
+        p.setPen(QColor(label_color if on else dim_col).darker(100 if on else 140))
         p.drawText(QRectF(0, 0, w, px(12)), Qt.AlignCenter, self.label)
         c = QPointF(w / 2, px(30))
         r = px(13)
         ring = QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r)
-        p.setPen(QPen(QColor("#01070b"), px(3), Qt.SolidLine, Qt.RoundCap))
+        p.setPen(QPen(QColor(spec.well), px(3), Qt.SolidLine, Qt.RoundCap))
         p.drawArc(ring, 225 * 16, -270 * 16)
         pos = self._pos(self.value)
         zero = self._pos(0.0) if self.lo < 0 < self.hi and not self.log else 0.0
-        arc_col = QColor(self.accent if on else DIM)
+        arc_col = QColor(self.accent if on else dim_col)
         p.setPen(QPen(arc_col, px(3), Qt.SolidLine, Qt.RoundCap))
         start = 225 - zero * 270
         p.drawArc(ring, int(start * 16), int(-(pos - zero) * 270 * 16))
         br = px(9)
-        p.setBrush(QColor("#0f2838"))
-        p.setPen(QPen(QColor(42, 212, 255, 200) if self.hasFocus() else QColor(255, 255, 255, 40),
-                      1))
+        body = QLinearGradient(c.x(), c.y() - br, c.x(), c.y() + br)
+        body.setColorAt(0.0, QColor(spec.knob_top))
+        body.setColorAt(1.0, QColor(spec.knob_bot))
+        p.setBrush(body)
+        ring_pen = (_qrgba(spec.accent, 210) if self.hasFocus()
+                    else _qrgba(spec.text, 0.16))
+        p.setPen(QPen(ring_pen, 1))
         p.drawEllipse(QRectF(c.x() - br, c.y() - br, 2 * br, 2 * br))
         a = math.radians(225 - pos * 270)
-        p.setPen(QPen(QColor("#f5f5f7") if on else QColor(DIM), px(2), Qt.SolidLine,
+        p.setPen(QPen(QColor(spec.text) if on else dim_col, px(2), Qt.SolidLine,
                       Qt.RoundCap))
         p.drawLine(QPointF(c.x() + px(3) * math.cos(a), c.y() - px(3) * math.sin(a)),
                    QPointF(c.x() + px(8) * math.cos(a), c.y() - px(8) * math.sin(a)))
         p.setFont(font(MONO, 9))
-        p.setPen(QColor("#9cc7cf") if on else QColor(DIM))
+        p.setPen(QColor(spec.soft) if on else dim_col)
         p.drawText(QRectF(0, px(46), w, px(14)), Qt.AlignCenter, self.fmt(self.value))
 
 
@@ -238,10 +301,11 @@ class CurveView(QWidget):
     FREQS = [20 * 1000 ** (i / 199) for i in range(200)]
     RANGE = 20.0
 
-    def __init__(self, filters_fn, parent=None, markers_fn=None):
+    def __init__(self, filters_fn, parent=None, markers_fn=None, rate_fn=None):
         super().__init__(parent)
         self.filters_fn = filters_fn
         self.markers_fn = markers_fn
+        self.rate_fn = rate_fn or (lambda: 48000.0)
         self.setMinimumSize(px(300), px(120))
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
@@ -253,36 +317,41 @@ class CurveView(QWidget):
         return h / 2 - max(-self.RANGE, min(self.RANGE, db)) / self.RANGE * (h / 2 - px(4))
 
     def paintEvent(self, e):
+        spec = theme.current()
+        grid_col = _qrgba(spec.text, 0.08)
+        zero_col = _qrgba(spec.text, 0.18)
+        dim_col = QColor(spec.dim)
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.fillRect(self.rect(), QColor("#01070b"))
+        p.fillRect(self.rect(), QColor(spec.well))
         p.setFont(font(MONO, 7))
         for f in (50, 100, 200, 500, 1000, 2000, 5000, 10000):
             x = self._x(f)
-            p.setPen(QPen(QColor(255, 255, 255, 18), 1))
+            p.setPen(QPen(grid_col, 1))
             p.drawLine(QPointF(x, 0), QPointF(x, self.height()))
-            p.setPen(QColor(DIM))
+            p.setPen(dim_col)
             p.drawText(QPointF(x + px(2), self.height() - px(3)),
                        f"{f // 1000}k" if f >= 1000 else str(f))
         for db in (-12, -6, 0, 6, 12):
             y = self._y(db)
-            p.setPen(QPen(QColor(255, 255, 255, 40 if db == 0 else 18), 1))
+            p.setPen(QPen(zero_col if db == 0 else grid_col, 1))
             p.drawLine(QPointF(0, y), QPointF(self.width(), y))
             if db:
-                p.setPen(QColor(DIM))
+                p.setPen(dim_col)
                 p.drawText(QPointF(px(2), y - px(2)), f"{db:+d}")
+        rate = float(self.rate_fn() or 48000.0)
         filters = self.filters_fn()
-        db = fx.response(filters, self.FREQS)
+        db = _response(filters, self.FREQS, rate)
         path = QPainterPath()
         for i, (f, d) in enumerate(zip(self.FREQS, db)):
             pt = QPointF(self._x(f), self._y(d))
             path.moveTo(pt) if i == 0 else path.lineTo(pt)
-        p.setPen(QPen(CYAN, px(2)))
+        p.setPen(QPen(QColor(spec.accent), px(2)))
         p.drawPath(path)
         if self.markers_fn:
             for frequency, color in self.markers_fn():
-                level = fx.response(filters, [frequency])[0]
-                p.setPen(QPen(QColor("#eaf7ff"), 1))
+                level = _response(filters, [frequency], rate)[0]
+                p.setPen(QPen(QColor(spec.text), 1))
                 p.setBrush(color)
                 p.drawEllipse(QPointF(self._x(frequency), self._y(level)), px(4), px(4))
 
@@ -306,20 +375,24 @@ class DynCurve(QWidget):
             self.update()
 
     def paintEvent(self, e):
+        spec = theme.current()
+        grid_col = _qrgba(spec.text, 0.08)
+        zero_col = _qrgba(spec.text, 0.18)
+        dim_col = QColor(spec.dim)
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         w = h = min(self.width(), self.height())
         p.translate((self.width() - w) / 2, (self.height() - h) / 2)
-        p.fillRect(QRectF(0, 0, w, h), QColor("#01070b"))
+        p.fillRect(QRectF(0, 0, w, h), QColor(spec.well))
 
         def pt(x, y):
             return QPointF((x - self.LO) / -self.LO * w, h - (y - self.LO) / -self.LO * h)
 
-        p.setPen(QPen(QColor(255, 255, 255, 18), 1))
+        p.setPen(QPen(grid_col, 1))
         for v in (-60, -40, -20):
             p.drawLine(pt(v, self.LO), pt(v, 0))
             p.drawLine(pt(self.LO, v), pt(0, v))
-        p.setPen(QPen(QColor(255, 255, 255, 40), 1, Qt.DashLine))
+        p.setPen(QPen(zero_col, 1, Qt.DashLine))
         p.drawLine(pt(self.LO, self.LO), pt(0, 0))
         ch = self.ch_fn()
         xs = sorted({self.LO + i * -self.LO / 120 for i in range(121)} |
@@ -331,7 +404,7 @@ class DynCurve(QWidget):
         color = None
         for i in range(1, len(xs)):
             mid = (xs[i - 1] + xs[i]) / 2
-            segment = (QColor(DIM) if not ch["dyn"] else
+            segment = (dim_col if not ch["dyn"] else
                        COMPRESSOR_COLOR if mid > ch["dyn_cthr"] else
                        EXPANDER_COLOR if mid < ch["dyn_ethr"] else DYNAMICS_COLOR)
             if color is not None and segment != color:
@@ -346,7 +419,7 @@ class DynCurve(QWidget):
             x = max(self.LO, min(0.0, self.level))
             y = fx.dynamics_curve(ch, [x])[0]
             if self.LO <= y <= 0.0:
-                p.setPen(QPen(QColor("#eaf7ff"), 1))
+                p.setPen(QPen(QColor(spec.text), 1))
                 p.setBrush(DYNAMICS_COLOR)
                 p.drawEllipse(pt(x, y), px(4), px(4))
 
@@ -378,10 +451,11 @@ def box(title_widget):
 
 def caption(text):
     lbl = QLabel(text.upper())
+    lbl.setObjectName("fxcaption")
     f = font(SANS, 9, QFont.Bold)
     f.setLetterSpacing(QFont.AbsoluteSpacing, px(1.8))
     lbl.setFont(f)
-    lbl.setStyleSheet(f"color:{DIM.name()}")
+    lbl.setStyleSheet(f"color:{theme.current().dim}")
     return lbl
 
 
@@ -399,12 +473,14 @@ class FxPanel(QWidget):
         super().__init__(parent, Qt.Tool if floating else Qt.Widget)
         self.setObjectName("fxpanel")
         self.setAttribute(Qt.WA_StyledBackground)
-        self.setWindowTitle(f"{name} — {what}" if name else what)
+        self.setWindowTitle(f"{name} - {what}" if name else what)
         self.lay = QVBoxLayout(self)
         self.knobs = {}           # key -> ValueKnob, to refresh after a paste or an outside change
         self.low = False
+        self._floating = floating
+        self._tag_color = None
         if floating:
-            self.setStyleSheet(PANEL_STYLE)
+            self.setStyleSheet(panel_style())
             self.lay.setContentsMargins(px(12), px(10), px(12), px(12))
             self.lay.setSpacing(px(8))
             return
@@ -424,7 +500,7 @@ class FxPanel(QWidget):
         head.addWidget(caption(what))
         self.hint = QLabel()                    # takes the width that is left
         self.hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.hint.setStyleSheet(f"color:{DIM.name()};font-size:{px(10)}px")
+        self.hint.setStyleSheet(f"color:{theme.current().dim};font-size:{px(10)}px")
         head.addWidget(self.hint, 1)
         close = QToolButton()
         close.setObjectName("fxclose")
@@ -440,8 +516,25 @@ class FxPanel(QWidget):
 
     def set_tag(self, name, color):
         """Show the strip's name on the tag, over a bar in the strip's colour."""
+        self._tag_color = color
         self.tag.setText(name)
         self.tag.setStyleSheet(label_style(color, False) + f"padding:0 {px(6)}px;")
+
+    def refresh_theme(self):
+        """Reapply the active theme stylesheet and repaint curves, knobs, and labels."""
+        spec = theme.current()
+        self.setStyleSheet(panel_style() if self._floating else docked_style())
+        if hasattr(self, "hint"):
+            self.hint.setStyleSheet(f"color:{spec.dim};font-size:{px(10)}px")
+        if self._tag_color is not None and hasattr(self, "tag"):
+            self.tag.setStyleSheet(label_style(self._tag_color, False) + f"padding:0 {px(6)}px;")
+        for lbl in self.findChildren(QLabel):
+            if lbl.objectName() == "fxcaption":
+                lbl.setStyleSheet(f"color:{spec.dim}")
+        for w in (self.findChildren(ValueKnob) + self.findChildren(CurveView)
+                  + self.findChildren(DynCurve)):
+            w.update()
+        self.update()
 
     def sizeHint(self):
         hint = super().sizeHint()
@@ -593,13 +686,15 @@ class EqPanel(StripPanel):
     TALL = 252
     preset_kind = "eq"
 
-    def __init__(self, name, fxs, model, kind, channels, parent=None):
+    def __init__(self, name, fxs, model, kind, channels, parent=None, rate_fn=None):
         super().__init__(name, "EQ", fxs, model, kind, channels, parent)
+        self.rate_fn = rate_fn or (lambda: getattr(self.parentWidget(), "rate", 48000) or 48000)
         self.switches, self.combos, self.band_captions = {}, {}, []
         curve = CurveView(
-            lambda: fx.eq_filters(self.ch, self.m),
+            lambda: _eq_filters(self.ch, self.m, float(self.rate_fn() or 48000.0)),
             markers_fn=lambda: [(self.ch[f"eq_f{b}"], EQ_BAND_COLORS[b - 1])
-                                for b in range(1, 4)] if self.ch["eq"] else [])
+                                for b in range(1, 4)] if self.ch["eq"] else [],
+            rate_fn=self.rate_fn)
         curve.setToolTip("Overall response; colored markers show the EQ band frequencies.")
         curve.setMinimumSize(px(220), px(72))
         curve.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -644,9 +739,10 @@ class EqPanel(StripPanel):
             col.setSpacing(px(2))
             top = QHBoxLayout()
             band_caption = caption(f"Band {b}")
+            band_caption.setObjectName("fxbandcaption")
             band_caption.setStyleSheet(
                 f"QLabel:enabled{{color:{EQ_BAND_COLORS[b - 1].name()}}}"
-                f"QLabel:disabled{{color:{DIM.name()}}}")
+                f"QLabel:disabled{{color:{theme.current().dim}}}")
             self.band_captions.append(band_caption)
             top.addWidget(band_caption)
             if types:
@@ -675,6 +771,14 @@ class EqPanel(StripPanel):
         self.body.addLayout(row)
         self.lay.addLayout(self.body, 1)
         self._enable()
+
+    def refresh_theme(self):
+        dim = theme.current().dim
+        for b, label in enumerate(self.band_captions):
+            label.setStyleSheet(
+                f"QLabel:enabled{{color:{EQ_BAND_COLORS[b].name()}}}"
+                f"QLabel:disabled{{color:{dim}}}")
+        super().refresh_theme()
 
     def set_low(self, low):
         self.body.setDirection(QBoxLayout.LeftToRight if low else QBoxLayout.TopToBottom)
@@ -794,29 +898,82 @@ class DynamicsPanel(StripPanel):
 
 # ------------------------------------------------------------------ room EQ (UCX II)
 class RoomEqPanel(FxPanel):
-    """The UCX II's Room EQ on an output: delay, volume calibration and 9 bands. Three rows of
-    knobs under a curve are too tall for a mixer row, so it is a window of its own."""
+    """The UCX II's Room EQ on an output: delay, volume calibration and 9 bands, with
+    independent Left / Right / Linked channel calibration. Three rows of knobs under a curve
+    are too tall for a mixer row, so it is a window of its own."""
 
-    def __init__(self, name, fxs, model, channels, parent=None):
+    def __init__(self, name, fxs, model, channels, parent=None, rate_fn=None):
         super().__init__(name, "Room EQ", parent, floating=True)
-        self.fx, self.m, self.channels = fxs, model, channels
-        self.lay.addWidget(CurveView(lambda: fx.room_filters(self.room, self.m)))
+        self.fx, self.m, self.channels = fxs, model, list(channels)
+        self.rate_fn = rate_fn or (lambda: getattr(self.parentWidget(), "rate", 48000) or 48000)
+        self.combos = {}
+        if len(self.channels) >= 2 and fxs["room"][self.channels[0]] != fxs["room"][self.channels[1]]:
+            self.channel_mode = "left"
+        else:
+            self.channel_mode = "linked" if len(self.channels) >= 2 else "left"
+
+        self.curve = CurveView(
+            lambda: _room_filters(self.room, self.m, float(self.rate_fn() or 48000.0)),
+            rate_fn=self.rate_fn)
+        self.lay.addWidget(self.curve)
+
         top = QHBoxLayout()
         self.on = on_button("Room EQ", self.room["on"], "9-band EQ to correct the room")
         self.on.toggled.connect(lambda on: (self.set("on", on), self._enable()))
         top.addWidget(self.on)
-        top.addSpacing(px(12))
+        top.addSpacing(px(8))
+
+        # Independent L / R / Linked channel selector for speaker calibration
+        self.channel_group = QButtonGroup(self)
+        self.channel_btns = {}
+        if len(self.channels) >= 2:
+            chan_box = QWidget()
+            chan_box.setObjectName("segment")
+            cl = QHBoxLayout(chan_box)
+            cl.setContentsMargins(px(2), px(2), px(2), px(2))
+            cl.setSpacing(0)
+            for mode, label, tip in (
+                    ("left", "Left", "Calibrate Left channel only"),
+                    ("right", "Right", "Calibrate Right channel only"),
+                    ("linked", "Linked", "Apply Room EQ changes to both Left and Right")):
+                b = QPushButton(label)
+                b.setObjectName("segbtn")
+                b.setCheckable(True)
+                b.setChecked(mode == self.channel_mode)
+                b.setToolTip(tip)
+                b.setAccessibleName(f"Room EQ channel {label}")
+                b.clicked.connect(lambda _=False, m=mode: self.set_channel_mode(m))
+                self.channel_group.addButton(b)
+                self.channel_btns[mode] = b
+                cl.addWidget(b)
+            top.addWidget(chan_box)
+            top.addSpacing(px(8))
+
         _, scale, lo, hi, default = fx.ROOM_DELAY
-        top.addWidget(self.knob("Delay", (scale, lo, hi, default), self.room["delay"],
-                                lambda v: self.set("delay", v), fmt=lambda v: f"{v:.1f}",
-                                unit="ms"))
+        delay_knob = self.knob("Delay", (scale, lo, hi, default), self.room["delay"],
+                               lambda v: self.set("delay", v), step=0.01,
+                               fmt=lambda v: f"{v:.2f}", unit="ms")
+        self.knobs["delay"] = delay_knob
+        top.addWidget(delay_knob)
         _, scale, lo, hi, default = fx.VOLUME_CAL
-        top.addWidget(self.knob("Vol. Cal.", (scale, lo, hi, default), self.room["volcal"],
-                                lambda v: self.set("volcal", v), unit="dB", step=0.05,
-                                fmt=lambda v: f"{v:+.2f}" if v else "0.00",
-                                name="Volume calibration"))
+        vol_knob = self.knob("Vol. Cal.", (scale, lo, hi, default), self.room["volcal"],
+                             lambda v: self.set("volcal", v), unit="dB", step=0.01,
+                             fmt=lambda v: f"{v:+.2f}" if v else "0.00",
+                             name="Volume calibration")
+        self.knobs["volcal"] = vol_knob
+        top.addWidget(vol_knob)
         top.addStretch(1)
+
+        self.reset_btn = QPushButton("Reset")
+        self.reset_btn.setToolTip("Restore Room EQ defaults for the selected channel(s)")
+        self.reset_btn.setAccessibleName("Reset Room EQ")
+        self.reset_btn.clicked.connect(self.reset_room)
+        top.addWidget(self.reset_btn)
+        self.presets_btn = QPushButton("Presets…")
+        self.presets_btn.setAccessibleName("Room EQ presets")
+        top.addWidget(self.presets_btn)
         self.lay.addLayout(top)
+
         self.bands = QFrame()
         self.bands.setObjectName("fxbox")
         grid = QGridLayout(self.bands)
@@ -829,44 +986,97 @@ class RoomEqPanel(FxPanel):
             col = b - 1
             grid.setColumnMinimumWidth(col, px(64))
             band = QLabel(f"Band {b}")
+            band.setObjectName("fxcaption")
             band.setFont(font(SANS, 9, QFont.Bold))
-            band.setStyleSheet(f"color:{DIM.name()}")
+            band.setStyleSheet(f"color:{theme.current().dim}")
             grid.addWidget(band, 0, col, Qt.AlignHCenter)
             if b in fx.ROOM_TYPE_BANDS:
                 items = types1 if b == 1 else types3
                 t = self.combo(f"Band {b} type", [short[n] for n in items], self.room[f"t{b}"],
-                               lambda i, k=f"t{b}": self.set(k, i))
+                               lambda i, k=f"t{b}": (self.set(k, i), self._enable()))
                 t.setToolTip("Filter type")
                 t.setFont(font(SANS, 9))
                 t.setStyleSheet(f"QComboBox{{padding:{px(1)}px {px(3)}px;font-size:{px(9)}px}}"
                                 "QComboBox::drop-down{width:0px;border:none}")
                 t.setFixedWidth(px(62))
+                self.combos[f"t{b}"] = t
                 grid.addWidget(t, 1, col, Qt.AlignHCenter)
             for r, (kind, label, name, kw) in enumerate((
                     ("g", "Gain", "gain", dict(fmt=db_fmt, unit="dB")),
                     ("f", "Freq", "frequency", dict(fmt=fmt_hz, log=True, unit="Hz")),
                     ("q", "Q", "Q", {}))):
                 key = f"{kind}{b}"
-                grid.addWidget(self.knob(label, fx.room_param(self.m, key), self.room[key],
-                                         lambda v, k=key: self.set(k, v), name=f"Band {b} {name}",
-                                         **kw), r + 2, col, Qt.AlignHCenter)
+                knob = self.knob(label, fx.room_param(self.m, key), self.room[key],
+                                 lambda v, k=key: self.set(k, v), name=f"Band {b} {name}",
+                                 **kw)
+                self.knobs[key] = knob
+                grid.addWidget(knob, r + 2, col, Qt.AlignHCenter)
         self.lay.addWidget(self.bands)
         self._enable()
 
     @property
+    def target_channels(self):
+        if len(self.channels) < 2 or self.channel_mode == "left":
+            return [self.channels[0]]
+        if self.channel_mode == "right":
+            return [self.channels[1]]
+        return list(self.channels)
+
+    @property
     def room(self):
+        if self.channel_mode == "right" and len(self.channels) >= 2:
+            return self.fx["room"][self.channels[1]]
         return self.fx["room"][self.channels[0]]
+
+    def set_channel_mode(self, mode):
+        if mode not in ("left", "right", "linked"):
+            return
+        if len(self.channels) < 2 and mode != "left":
+            return
+        self.channel_mode = mode
+        if mode in self.channel_btns:
+            self.channel_btns[mode].setChecked(True)
+        self.refresh()
 
     def set(self, key, v):
         cur = self.room[key]
         v = bool(v) if isinstance(cur, bool) else int(round(v)) if isinstance(cur, int) else \
             round(float(v), 3)
-        for c in self.channels:
+        for c in self.target_channels:
             self.fx["room"][c][key] = v
         self.emit()
 
+    def reset_room(self):
+        defaults = fx.default_room(self.m)
+        for c in self.target_channels:
+            self.fx["room"][c].update(defaults)
+        self.refresh()
+        self.emit()
+
+    def refresh(self):
+        """Show the model again (after channel switch, reset, preset recall, or hw readback)."""
+        rm = self.room
+        self.on.blockSignals(True)
+        self.on.setChecked(bool(rm["on"]))
+        self.on.blockSignals(False)
+        for key, knob in self.knobs.items():
+            knob.set_value(rm[key])
+        for key, combo in self.combos.items():
+            combo.blockSignals(True)
+            combo.setCurrentIndex(max(0, min(combo.count() - 1, int(rm[key]))))
+            combo.blockSignals(False)
+        self._enable()
+        self.curve.update()
+
     def _enable(self):
-        self.bands.setEnabled(self.room["on"])
+        on = bool(self.room["on"])
+        self.bands.setEnabled(on)
+        types1, types3 = self.m.eq_types
+        for b in fx.ROOM_TYPE_BANDS:
+            types = types1 if b == 1 else types3
+            idx = min(int(self.room[f"t{b}"]), len(types) - 1)
+            name = types[idx]
+            self.knobs[f"g{b}"].setEnabled(on and "Pass" not in name)
 
 
 # ------------------------------------------------------------------ reverb and echo

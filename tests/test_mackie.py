@@ -156,6 +156,50 @@ class MackiePanelTest(unittest.TestCase):
         self.panel.surface_message(mackie.fader_message(0, -19.0))
         self.assertEqual(len(self.moves), 2)
 
+    def test_idle_polling_skips_redundant_sync_and_backs_off(self):
+        from openface_mixer import mackie_link
+        self.ports["surface_in"].get_message.return_value = None
+        self.ports["daw_in"].get_message.return_value = None
+        self.panel.sync_hardware(force=True)
+        self.panel._set_active_pace()
+        self.assertEqual(self.panel.timer.interval(), mackie_link.ACTIVE_POLL_MS)
+        with mock.patch.object(self.panel, "sync_hardware", wraps=self.panel.sync_hardware) as spy:
+            for _ in range(mackie_link.IDLE_AFTER_TICKS + 2):
+                self.panel.poll()
+            spy.assert_not_called()
+        self.assertEqual(self.panel.timer.interval(), mackie_link.IDLE_POLL_MS)
+        # External value change wakes up sync and returns to active pace
+        self.values = [(("play:0", 0), -10.0)]
+        with mock.patch.object(self.panel, "sync_hardware", wraps=self.panel.sync_hardware) as spy:
+            self.panel.poll()
+            self.assertEqual(spy.call_count, 1)
+        self.assertEqual(self.panel.timer.interval(), mackie_link.ACTIVE_POLL_MS)
+
+    def test_fader_message_avoids_triple_sync_hardware(self):
+        def move(channel, db):
+            self.moves.append((channel, db))
+            self.values[0] = (self.values[0][0], db)
+
+        self.panel.move_hardware = move
+        self.panel.sync_hardware(force=True)
+        self.panel.surface_message(mackie.fader_message(0, -20.0))  # pick up
+        fader_msg = mackie.fader_message(0, -18.0)
+        self.ports["surface_in"].get_message.side_effect = [(fader_msg, 0.0), None]
+        self.ports["daw_in"].get_message.return_value = None
+        with mock.patch.object(self.panel, "sync_hardware", wraps=self.panel.sync_hardware) as spy:
+            self.panel.poll()
+            self.assertLessEqual(spy.call_count, 1)
+        self.assertEqual(len(self.moves), 1)
+
+    def test_rtmidi_callback_delivers_messages(self):
+        self.panel.sync_hardware(force=True)
+        self.panel._callback_ports.add("surface_in")
+        self.panel._on_midi_callback((mackie.fader_message(0, -20.0), 0.0), "surface_in")
+        self.panel._on_midi_callback((mackie.fader_message(0, -18.0), 0.0), "surface_in")
+        self.panel._drain_callbacks()
+        self.assertEqual(len(self.moves), 1)
+        self.ports["surface_in"].get_message.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

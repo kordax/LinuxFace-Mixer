@@ -37,6 +37,11 @@ class Device:
     alsa_card = None         # ALSA card short name holding its settings controls (Hardware)
     meter_rms = ()           # kinds ("in", "play", "out") whose RMS level the engine reports
     meter_overs = False      # the engine reports how many full-scale samples came in a row
+    supports_width = False           # linked-pair stereo width control
+    supports_global_fx = False       # global reverb / echo FX unit
+    supports_loopback = False        # hardware output-to-input loopback
+    supports_crossfeed = False       # headphone crossfeed
+    supports_pre_post_meters = False # switchable pre/post-FX and pre/post-fader meters
 
     @property
     def shm_name(self):
@@ -197,6 +202,7 @@ class Fireface802(FireWireDevice):
     name = "RME Fireface 802"
     proto = fireface802
     unit_version = 0x000005      # SND_FF_UNIT_VERSION_802 in the kernel driver
+    supports_global_fx = True
 
     def device_words(self, st):
         hw = st["hw"]
@@ -259,6 +265,14 @@ class FirefaceUCX2(ClassCompliantUSB, FireWireDevice):
     name = "RME Fireface UCX II"
     proto = ucx2
     usb_card = ucx2.USB_CARD_NAME
+    supports_width = True
+    supports_global_fx = True
+    supports_loopback = True
+    supports_crossfeed = True
+    supports_pre_post_meters = True
+
+    def device_words(self, st, cue=None):
+        return 0, ucx2.usb_commands(st["hw"], st, cue=cue)
 
     def channel_has_settings(self, kind, c):
         return ucx2.channel_has_settings(kind, c)
@@ -270,6 +284,8 @@ class FirefaceUFX3(ClassCompliantUSB, FireWireDevice):
     name = "RME Fireface UFX III"
     proto = ufx3
     usb_card = ufx3.USB_CARD_NAME
+    supports_width = True
+    supports_global_fx = True
 
     def channels(self, kind, mode):
         return ufx3.channels(kind, mode)
@@ -290,6 +306,8 @@ class FirefaceUFX(ClassCompliantUSB, FireWireDevice):
     name = "RME Fireface UFX"
     proto = ufx
     usb_card = ufx.USB_CARD_NAME
+    supports_width = True
+    supports_global_fx = True
 
     def channels(self, kind, mode):
         return ufx.channels(kind, mode)
@@ -319,6 +337,8 @@ class FirefaceUFXFireWire(FireWireDevice):
     name = "RME Fireface UFX (FireWire)"
     proto = ufx
     unit_version = UFX_FW_UNIT_VERSION
+    supports_width = True
+    supports_global_fx = True
 
     def channels(self, kind, mode):
         return ufx.channels("out" if kind == "play" else kind, mode)

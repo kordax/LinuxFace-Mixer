@@ -56,12 +56,21 @@ class AddressTest(unittest.TestCase):
         self.assertEqual((r[0x300D], r[0x3016]), (100, 500))   # reverb width, echo delay (ms)
         self.assertEqual(r[0x3401], 1)                  # output 1 room EQ on
         self.assertEqual(r[0x341F], 25)                 # output 1 band 9 Q
-        self.assertEqual(r[0x3420], 15)                 # output 2 delay, 0.1 ms
+        self.assertEqual(r[0x3420], 150)                # output 2 delay, 0.01 ms (scale 100)
         self.assertEqual(r[0x050B], -125 & 0xFFFF)      # output 1 volume calibration
         self.assertIn(0x47A0, r)                        # playback 1 FX send left
         self.assertIn(0x47E0, r)
         # 0x35D1 is output 15's band 5 Q, not output 1's switch (which the unit reports there)
         self.assertEqual(r[0x35D1], 10)
+
+    def test_room_delay_scale_100(self):
+        self.assertEqual(fx.ROOM_DELAY, ("delay", 100, 0.0, 42.5, 0.0))
+        s = ucx2.default_settings()
+        s["fx"]["room"][0]["delay"] = 0.01
+        s["fx"]["room"][1]["delay"] = 42.5
+        r = regs(ucx2.usb_commands(s))
+        self.assertEqual(r[0x3400], 1)
+        self.assertEqual(r[0x3420], 4250)
 
     def test_room_eq_layout(self):
         words = fx._room_words(fx.MODELS["ucx2"], 0, dict(fx.default_room(fx.MODELS["ucx2"]),
@@ -217,6 +226,67 @@ class MuteSoloTest(unittest.TestCase):
         osc_remote.apply(self.st, dev, 1, "/input/2/mute", [0.0])
         self.assertIn(0x0201FF88, dev.device_words(self.st)[1])
 
+    def test_mute_group_silences_fx_sends(self):
+        m.set_mute_group(self.st, "in:2", 0, 1)
+        m.set_mute_group(self.st, "play:5", 0, 1)
+        # Off: FX sends stay active
+        self.assertIn(0x0201FF88, self.words())
+        self.assertIn(0x47A59000, self.words())
+        # On: mute group silences both input and playback FX sends
+        self.st["mute_groups"][0]["on"] = True
+        cmds = self.words()
+        self.assertIn(0x0201FD76, cmds)
+        self.assertIn(0x47A50000, cmds)
+        self.assertIn(0x47E50000, cmds)
+        self.assertIn(0x0001FF88, cmds)             # AN 1 not in mute group
+
+    def test_control_room_fx_return_routing(self):
+        st = state("ucx2")
+        f = st["hw"]["fx"]
+        f["ret"][0] = f["ret"][1] = -6.0            # Main (pair 0)
+        f["ret"][2] = f["ret"][3] = -12.0           # Speaker B (pair 1)
+        f["ret"][6] = f["ret"][7] = -3.0            # Phones (pair 3)
+        st["control_room"] = {
+            "main": 0, "main_b": 1, "phones": [3], "speaker_b": False,
+            "ext_in": False, "talkback": False, "talkback_dests": [],
+            "talkback_dim_db": -20.0,
+        }
+        # Default backward-compatible call without cr_state leaves raw returns intact
+        raw = regs(fx.commands(f, fx.MODELS["ucx2"], st, usb=True))
+        self.assertEqual(raw[20 << 6 | 0x03], -60 & 0xFFFF)
+        self.assertEqual(raw[22 << 6 | 0x03], -120 & 0xFFFF)
+
+        # Speaker B off silences main_b FX return; Speaker B on mirrors Main to B and silences Main
+        r = regs(fx.commands(f, fx.MODELS["ucx2"], st, usb=True, cr_state=st))
+        self.assertEqual(r[20 << 6 | 0x03], -60 & 0xFFFF)
+        self.assertEqual(r[22 << 6 | 0x03], -650 & 0xFFFF)
+        st["control_room"]["speaker_b"] = True
+        r = regs(fx.commands(f, fx.MODELS["ucx2"], st, usb=True, cr_state=st))
+        self.assertEqual(r[20 << 6 | 0x03], -650 & 0xFFFF)
+        self.assertEqual(r[22 << 6 | 0x03], -60 & 0xFFFF)
+
+        # Cue copies cued pair (3, -3.0 dB) to Main (and onto Speaker B when B is on)
+        r = regs(fx.commands(f, fx.MODELS["ucx2"], st, usb=True, cr_state=st, cue=3))
+        self.assertEqual(r[22 << 6 | 0x03], -30 & 0xFFFF)
+
+        # Ext In mutes Main FX return
+        st["control_room"]["speaker_b"] = False
+        st["control_room"]["ext_in"] = True
+        r = regs(fx.commands(f, fx.MODELS["ucx2"], st, usb=True, cr_state=st))
+        self.assertEqual(r[20 << 6 | 0x03], -650 & 0xFFFF)
+
+        # Talkback Dim attenuates Phones FX return by -20 dB (-3.0 -> -23.0 dB)
+        st["control_room"]["ext_in"] = False
+        st["control_room"]["talkback"] = True
+        r = regs(fx.commands(f, fx.MODELS["ucx2"], st, usb=True, cr_state=st))
+        self.assertEqual(r[26 << 6 | 0x03], -230 & 0xFFFF)
+
+        # Output mute silences FX return
+        st["control_room"]["talkback"] = False
+        st["out"][3]["mute"] = True
+        r = regs(fx.commands(f, fx.MODELS["ucx2"], st, usb=True, cr_state=st))
+        self.assertEqual(r[26 << 6 | 0x03], -650 & 0xFFFF)
+
 
 class LinkTest(unittest.TestCase):
     """A linked pair runs on its left channel's effects; the right channel's own stay stored
@@ -327,12 +397,12 @@ class SettingsTest(unittest.TestCase):
 
     def test_a_send_or_return_level_that_is_not_a_number_is_off(self):
         s = ff.default_settings()
-        s["fx"]["send"]["in"][:4] = [float("nan"), "x", -12.0, 10 ** 400]
-        s["fx"]["ret"][0] = float("inf")
+        s["fx"]["send"]["in"][:6] = [float("nan"), "x", -12.0, 10 ** 400, -65.0, 5.0]
+        s["fx"]["ret"][:3] = [float("inf"), -90.0, 3.0]
         s["fx"]["in"][0]["eq_g1"] = 10 ** 400       # too large for a float: the default
         f = ff.upgrade_settings(s)["fx"]
-        self.assertEqual(f["send"]["in"][:4], [None, None, -12.0, None])
-        self.assertIsNone(f["ret"][0])
+        self.assertEqual(f["send"]["in"][:6], [None, None, -12.0, None, None, 0.0])
+        self.assertEqual(f["ret"][:3], [None, None, 0.0])
         self.assertEqual(f["in"][0]["eq_g1"], 0.0)
 
     def test_good_settings_are_not_changed(self):
@@ -376,6 +446,21 @@ class CurveTest(unittest.TestCase):
         low, high = fx.response(fx.eq_filters(ch, fx.MODELS["ff802"]), [50, 5000])
         self.assertLess(low, -40)
         self.assertGreater(high, -0.5)
+
+    def test_low_cut_odd_orders_and_sample_rate(self):
+        # 6 dB/oct (slope=0) and 18 dB/oct (slope=2) use a true 1st-order bilinear highpass
+        for slope, target_slope in ((0, 6.0), (1, 12.0), (2, 18.0), (3, 24.0)):
+            ch = fx.default_channel(fx.MODELS["ucx2"])
+            ch.update(lc=True, lc_freq=400, lc_slope=slope)
+            flts = fx.eq_filters(ch, fx.MODELS["ucx2"], rate=96000.0)
+            at_cut, f_low, f_oct = fx.response(flts, [400.0, 40.0, 20.0], rate=96000.0)
+            self.assertAlmostEqual(at_cut, -3.01, delta=0.15)
+            self.assertAlmostEqual(f_low - f_oct, target_slope, delta=0.25)
+        # room_filters also accepts rate
+        room = fx.default_room(fx.MODELS["ucx2"])
+        room.update(on=True, g5=6.0, f5=1000)
+        rf = fx.room_filters(room, fx.MODELS["ucx2"], rate=96000.0)
+        self.assertAlmostEqual(fx.response(rf, [1000.0], rate=96000.0)[0], 6.0, places=1)
 
     def test_compressor(self):
         ch = fx.default_channel(fx.MODELS["ucx2"])

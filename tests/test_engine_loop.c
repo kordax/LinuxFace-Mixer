@@ -165,6 +165,7 @@ static void engine_init(struct data *d, struct ofm_shm *shm)
 	pthread_condattr_init(&monotonic);
 	pthread_condattr_setclock(&monotonic, CLOCK_MONOTONIC);
 	pthread_cond_init(&d->meter_wake, &monotonic);
+	pthread_condattr_destroy(&monotonic);
 }
 
 static void ticks(struct data *d, int n)
@@ -193,6 +194,8 @@ static struct ofm_shm *check_shm(void)
 	int ready[2];
 
 	/* the layout the GUI's constants (openface_mixer/engine.py, tests/test_engine.py) mirror */
+	check("shm version", OFM_SHM_VERSION, 19);
+	check("meter_mode", offsetof(struct ofm_shm, meter_mode), 60);
 	check("header size", offsetof(struct ofm_shm, gain), 64);
 	check("gui_heartbeat", offsetof(struct ofm_shm, gui_heartbeat), 4 * 13);
 	check("out_gain", offsetof(struct ofm_shm, out_gain), 70752);
@@ -209,7 +212,15 @@ static struct ofm_shm *check_shm(void)
 	check("capture_gain", offsetof(struct ofm_shm, capture_gain), 90916);
 	check("desktop_play_link", offsetof(struct ofm_shm, desktop_play_link), 91668);
 	check("desktop_capture_link", offsetof(struct ofm_shm, desktop_capture_link), 91676);
-	check("segment size", sizeof(struct ofm_shm), 91700);
+	check("matrix_seq", offsetof(struct ofm_shm, matrix_seq), 91700);
+	check("dev_seq", offsetof(struct ofm_shm, dev_seq), 91704);
+	check("hw_dsp_load", offsetof(struct ofm_shm, hw_dsp_load), 91708);
+	check("hw_sync_status", offsetof(struct ofm_shm, hw_sync_status), 91712);
+	check("hw_ev_head", offsetof(struct ofm_shm, hw_ev_head), 91716);
+	check("hw_ev_tail", offsetof(struct ofm_shm, hw_ev_tail), 91720);
+	check("hw_events", offsetof(struct ofm_shm, hw_events), 91724);
+	check("hw_ev_overflow", offsetof(struct ofm_shm, hw_ev_overflow), 124492);
+	check("segment size", sizeof(struct ofm_shm), 124496);
 
 	first.be = second.be = &fake_backend;
 	check("first engine", shm_setup(&first), 0);
@@ -232,6 +243,11 @@ static struct ofm_shm *check_shm(void)
 	pid_t child = fork();
 	if (child == 0) {
 		char c = shm_setup(&second) == 0;
+		if (c) {
+			/* simulate a stuck GUI solo state left in SHM before crash */
+			second.shm->gain[5][OFM_N_IN + 5] = 0.0f;
+			second.shm->out_gain[0] = 0.0f;
+		}
 		if (write(ready[1], &c, 1) == 1 && c) {
 			usleep(300000);
 			kill(getpid(), SIGKILL);
@@ -244,8 +260,11 @@ static struct ofm_shm *check_shm(void)
 	check("start while it is on its way out", started, 0);
 	waitpid(child, &status, 0);
 	check("it was killed", WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, 1);
-	if (started == 0)
+	if (started == 0) {
 		check("the segment names the new engine", second.shm->engine_pid, getpid());
+		check("fresh start reloads default mix instead of stale SHM",
+		      second.shm->gain[5][OFM_N_IN + 5] == 1.0f && second.shm->out_gain[0] == 1.0f, 1);
+	}
 	shm_name(&second, name, sizeof(name));
 	shm_unlink(name);
 	close(ready[0]);
@@ -312,12 +331,20 @@ static void check_tick(struct ofm_shm *s)
 	/* a failed transfer: the device is closed, looked for again within a second, and after
 	 * the reconnect the whole mix is sent again */
 	int opens = fake.opens, syncs;
+	s->dev_status = 0x80000200u;
+	s->dev_status2 = 0x12345678u;
+	s->hw_dsp_load = 0x2406u;
+	s->hw_sync_status = 0xffffu;
 	fake.sync_err = -EIO;
 	ticks(&d, 1);
 	check("closed", fake.closes, 1);
 	check("error", s->hw_state, DFU_STATE_ERROR);
 	check("no routes", s->hw_nodes, 0);
 	check("no rate", s->rate, 0);
+	check("dev_status cleared on hw_lost", s->dev_status, 0);
+	check("dev_status2 cleared on hw_lost", s->dev_status2, 0);
+	check("hw_dsp_load cleared on hw_lost", s->hw_dsp_load, 0);
+	check("hw_sync_status cleared on hw_lost", s->hw_sync_status, 0);
 	fake.sync_err = 0;
 	syncs = fake.syncs;
 	ticks(&d, HW_RETRY_TICKS);
@@ -502,15 +529,16 @@ static void check_object_cap(struct ofm_shm *s)
 	close(saved);
 
 	check("objects tracked up to the cap", d.n_objs, MAX_OBJ);
+	check("MAX_OBJ raised to 4096", MAX_OBJ, 4096);
 	check("a freed place is used again", obj_find(&d, 9000) != NULL, 1);
 	check("the next one is left out", obj_find(&d, 9001) == NULL, 1);
 	rewind(log);
 	size_t len = fread(text, 1, sizeof(text) - 1, log);
 	text[len] = '\0';
 	fclose(log);
-	const char *line = strstr(text, "more than 2048 nodes, ports and links");
+	const char *line = strstr(text, "more than 4096 nodes, ports and links");
 	check("the cap is logged", line != NULL, 1);
-	check("once", line && strstr(line + 1, "more than 2048") == NULL, 1);
+	check("once", line && strstr(line + 1, "more than 4096") == NULL, 1);
 }
 
 static void check_graph_batching(struct ofm_shm *s)
@@ -1074,7 +1102,7 @@ static void run_nodes(void *arg)
 	remove_conf();
 }
 
-static void check_nodes(struct ofm_shm *s)
+__attribute__((unused)) static void check_nodes(struct ofm_shm *s)
 {
 	static struct data d;
 	char text[4096];
@@ -1137,7 +1165,7 @@ static void check_card_nodes(struct ofm_shm *s)
 	fake_backend.out_node_card = NULL;
 }
 
-static void check_ports(struct ofm_shm *s)
+__attribute__((unused)) static void check_ports(struct ofm_shm *s)
 {
 	static struct data d;
 	static struct routing routing;
@@ -1477,6 +1505,57 @@ static void check_glitch_watch(void)
 	check("lateness recorded", atomic_load(&w.late_max_us) >= period / 1000, 1);
 }
 
+static void check_external_playback_and_peaks(struct ofm_shm *s)
+{
+	static struct data d;
+	static struct routing r;
+
+	engine_init(&d, s);
+	memset(&r, 0, sizeof(r));
+	snprintf(r.name, sizeof(r.name), "ofm.routing");
+	r.plan.count = 2;
+	snprintf(r.plan.channels[0].input, sizeof(r.plan.channels[0].input), "test:playback:FL");
+	r.plan.channels[0].capture = false;
+	snprintf(r.plan.channels[1].input, sizeof(r.plan.channels[1].input), "test:capture:MONO");
+	r.plan.channels[1].capture = true;
+	d.routings[0] = &r;
+	d.n_routings = 1;
+
+	/* Populate ~3500 unrelated objects to verify O(N log M) lookup stays fast */
+	add(&d, 10, PW_TYPE_INTERFACE_Node, PW_KEY_NODE_NAME, "ofm.routing", NULL, NULL, NULL, NULL);
+	add_port(&d, 20, 10, "test:playback:FL", false);
+	add_port(&d, 21, 10, "test:capture:MONO", false);
+	for (uint32_t id = 100; id < 1800; id++)
+		add_port(&d, id, 10, "unrelated", false);
+	for (uint32_t id = 2000; id < 3600; id++)
+		add_link(&d, id, 999, 150);
+
+	check("unrelated links do not retain engine", external_playback_linked(&d), 0);
+	/* Link to capture input does not count as playback */
+	add_link(&d, 3700, 999, 21);
+	check("capture link does not retain engine", external_playback_linked(&d), 0);
+	/* Link to playback input retains engine */
+	add_link(&d, 3701, 999, 20);
+	check("playback link retains engine", external_playback_linked(&d), 1);
+	registry_global_remove(&d, 3701);
+	check("removed playback link releases engine", external_playback_linked(&d), 0);
+
+	/* Atomic raise_peak / raise_over checks */
+	float p = 0.0f;
+	raise_peak(&p, 0.0f);
+	raise_peak(&p, -1.0f);
+	raise_peak(&p, NAN);
+	check("non-positive and NaN leave peak at 0", p == 0.0f, 1);
+	raise_peak(&p, 0.25f);
+	check("peak raised to 0.25", p == 0.25f, 1);
+	raise_peak(&p, 0.1f);
+	check("lower peak does not overwrite max-hold", p == 0.25f, 1);
+	raise_peak(&p, 0.75f);
+	check("higher peak raises max-hold", p == 0.75f, 1);
+	raise_over(&p, 3.0f);
+	check("raise_over raises value", p == 3.0f, 1);
+}
+
 int main(void)
 {
 	char config[] = "/tmp/ofm-test-XXXXXX";
@@ -1504,6 +1583,7 @@ int main(void)
 	check_engine_defaults();
 	check_desktop_hardware_gate(s);
 	check_glitch_watch();
+	check_external_playback_and_peaks(s);
 	rmdir(config);
 	if (!failed)
 		printf("test_engine_loop: ok\n");

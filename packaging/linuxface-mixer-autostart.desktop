@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=LinuxFace Mixer
+GenericName=RME Audio Interface Mixer
+Comment=Start LinuxFace Mixer in the system tray for RME audio interfaces
+Exec="@BINDIR@/linuxface-mixer" --background
+TryExec=@BINDIR@/linuxface-mixer
+Icon=linuxface-mixer
+Terminal=false
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=2
+Categories=AudioVideo;Audio;Mixer;

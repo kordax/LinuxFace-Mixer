@@ -60,6 +60,41 @@ def lin2db(v):
     return 20.0 * math.log10(v) if v > 1e-9 else NEG_INF
 
 
+def decode_dsp_load(raw):
+    """Decode RME UCX II DSP telemetry (register 0x3080 or normalized float) into (pct, vers).
+
+    On Fireface UCX II, register 0x3080 (HARDWARE_DSPVERLOAD) packs the DSP version in the
+    high byte ((val >> 8) & 0xFF) and the live DSP load percentage in the low byte
+    (val & 0xFF). Idle 0x2400 (decimal 9216) therefore means 0% load on DSP version 36.
+    Returns (load_pct_0_to_100_or_None, dsp_vers_or_None).
+    """
+    if raw is None or isinstance(raw, bool):
+        return None, None
+    if isinstance(raw, (tuple, list)):
+        return decode_dsp_load(raw[0]) if raw else (None, None)
+    if isinstance(raw, dict):
+        val = raw.get("dsp_load", raw.get("load"))
+        explicit_vers = raw.get("dsp_vers", raw.get("version"))
+        pct, vers = decode_dsp_load(val)
+        if vers is None and isinstance(explicit_vers, int) and not isinstance(explicit_vers, bool):
+            vers = explicit_vers
+        return pct, vers
+    if isinstance(raw, float):
+        if not math.isfinite(raw):
+            return None, None
+        pct = raw * 100.0 if 0.0 <= raw <= 1.0 else raw
+        return round(max(0.0, min(100.0, pct)), 1), None
+    if isinstance(raw, int):
+        if raw < 0:
+            return None, None
+        if raw > 0xFF:
+            load = min(100, raw & 0xFF)
+            vers = (raw >> 8) & 0xFF
+            return float(load), vers
+        return float(min(100, raw)), None
+    return None, None
+
+
 def fmt_db(db):
     if db is None or db == NEG_INF:
         return "-∞"
@@ -85,12 +120,14 @@ def fader_db(db):
 
 
 # Fader taper (position 0..1 <-> dB): piecewise linear with most travel around 0 dB, like Logic.
-TAPER = [(0.0, -90.0), (0.05, -60.0), (0.12, -45.0), (0.25, -30.0), (0.40, -20.0),
+# TAPER[0] aligns with FADER_MIN_DB (-80 dB) at position 0.001 so dragging down never lands below
+# -80 dB while -80 dB still round-trips distinctly from -inf (position 0.0).
+TAPER = [(0.001, FADER_MIN_DB), (0.05, -60.0), (0.12, -45.0), (0.25, -30.0), (0.40, -20.0),
          (0.60, -10.0), (0.80, 0.0), (1.0, 6.0)]
 
 
 def pos2db(p):
-    if p <= 0.001:
+    if p < TAPER[0][0]:
         return NEG_INF
     for (p0, d0), (p1, d1) in zip(TAPER, TAPER[1:]):
         if p <= p1:
@@ -99,7 +136,7 @@ def pos2db(p):
 
 
 def db2pos(db):
-    if db is None or db == NEG_INF or db <= TAPER[0][1]:
+    if db is None or db == NEG_INF or db < TAPER[0][1]:
         return 0.0
     for (p0, d0), (p1, d1) in zip(TAPER, TAPER[1:]):
         if db <= d1:
@@ -229,7 +266,9 @@ def checked_mix(mix, strict=True):
         return v is None or v == NEG_INF or is_num(v)
 
     def level(v):
-        return None if v is None or v == NEG_INF else min(FADER_MAX_DB, v)
+        if v is None or v == NEG_INF or v < FADER_MIN_DB:
+            return None
+        return min(FADER_MAX_DB, v)
 
     def send(v):
         if not (isinstance(v, list) and len(v) == 2 and is_level(v[0]) and is_num(v[1])):
@@ -533,7 +572,16 @@ def set_stereo(st, kind, c, on):
             if own and lt == rt == [own["sends"][0][p][0], 0.0]:
                 lt[:], rt[:] = own["sends"][0][p], own["sends"][1][p]
             else:
-                rt[0] = lt[0]
+                db, bal = lt[0], lt[1]
+                if db is None:
+                    lt[0] = rt[0] = None
+                else:
+                    gl = min(1.0, 1.0 - bal)
+                    gr = min(1.0, 1.0 + bal)
+                    l_db = fader_db(db + lin2db(gl)) if gl > 0.0 else NEG_INF
+                    r_db = fader_db(db + lin2db(gr)) if gr > 0.0 else NEG_INF
+                    lt[0] = None if l_db == NEG_INF else round(l_db, 2)
+                    rt[0] = None if r_db == NEG_INF else round(r_db, 2)
                 lt[1], rt[1] = -1.0, 1.0
         if own and own["group"]:
             st["groups"][right_key] = own["group"]
@@ -736,19 +784,25 @@ def trim_sends(st, key, old_db, new_db):
     chans = strip_channels(st, kind, idx)
     sel = strip_submix(st, key)
     own = st["unlinked"].get(key) if len(chans) == 2 else None
-    rows = [(row, sel) for row in (st["sends"][kind][c] for c in chans)]
-    rows += [(row, None) for row in own["sends"]] if own else []
-    for row, skip in rows:
-        for p, send in enumerate(row):
-            if p != skip and send[0] is not None:
+    linked_row = st["sends"][kind][idx]
+    for c in chans:
+        for p, send in enumerate(st["sends"][kind][c]):
+            if p != sel and send[0] is not None:
                 send[0] = round(max(FADER_MIN_DB, min(FADER_MAX_DB, send[0] + delta)), 2)
+    if own:
+        for row in own["sends"]:
+            for p, send in enumerate(row):
+                # Do not trim hidden unlinked sends for submixes that are OFF on the linked strip.
+                if send[0] is not None and linked_row[p][0] is not None:
+                    send[0] = round(max(FADER_MIN_DB, min(FADER_MAX_DB, send[0] + delta)), 2)
     return new_db
 
 
 def muted_by_groups(st):
     """{(kind, channel, pair)} of the sends that mute groups silence now. The right channel of
     a linked pair has no strip, so its own membership waits until the pair is unlinked."""
-    return {(kind, c, p) for grp in st["mute_groups"] if grp["on"] for key, p in grp["sends"]
+    return {(kind, c, p) for grp in st.get("mute_groups", ()) if grp["on"]
+            for key, p in grp["sends"]
             for kind, idx in [parse_key(key)] if not (idx % 2 and st["stereo"][kind][idx // 2])
             for c in strip_channels(st, kind, idx)}
 
@@ -824,5 +878,6 @@ def clear_sends_outside(st, channels):
             del groups[key]
     for grp in st["mute_groups"]:
         grp["sends"] = [s for s in grp["sends"] if not missing(s[0]) and 2 * s[1] in outs]
+        grp["on"] = grp["on"] and bool(grp["sends"])
     st["mirror"] = {k: p for k, p in st["mirror"].items()
                     if not missing(k) and 2 * p in outs}

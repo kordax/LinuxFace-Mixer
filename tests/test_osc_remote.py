@@ -49,6 +49,21 @@ class CodecTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 osc.decode(bad)
 
+    def test_decode_caps_messages_per_packet_at_256(self):
+        msg = osc.encode_message("/a", 1.0)
+        head = b"#bundle\0" + struct.pack(">II", 0, 1)
+        item = struct.pack(">I", len(msg)) + msg
+        at_limit = head + item * osc.MAX_PACKET_MESSAGES
+        self.assertEqual(len(osc.decode(at_limit)), osc.MAX_PACKET_MESSAGES)
+        over_limit = head + item * (osc.MAX_PACKET_MESSAGES + 1)
+        with self.assertRaises(ValueError):
+            osc.decode(over_limit)
+        # Nested bundles count toward the same total cap
+        sub = head + item * 129
+        nested = head + struct.pack(">I", len(sub)) + sub + struct.pack(">I", len(sub)) + sub
+        with self.assertRaises(ValueError):
+            osc.decode(nested)
+
 
 class FaderCurveTest(unittest.TestCase):
     def test_known_points(self):
@@ -220,8 +235,18 @@ class RemoteSettingsTest(unittest.TestCase):
         self.assertFalse(r["enabled"])
         self.assertEqual((r["port"], r["out_port"]), (7001, 9001))
         self.assertEqual(r["host"], "")
+        self.assertEqual(r["bind_host"], "127.0.0.1")
         self.assertTrue(r["levels"])
         self.assertIs(st["remote"], r)
+
+    def test_bind_host_validation(self):
+        self.assertEqual(osc.remote_settings({"remote": {"bind_host": "0.0.0.0"}})["bind_host"],
+                         "0.0.0.0")
+        self.assertEqual(osc.remote_settings({"remote": {"bind_host": "127.0.0.1"}})["bind_host"],
+                         "127.0.0.1")
+        for bad in ("", "localhost", "999.0.0.1", "1", 123, None):
+            r = osc.remote_settings({"remote": {"bind_host": bad}})
+            self.assertEqual(r["bind_host"], "127.0.0.1", bad)
 
     def test_existing_settings_are_kept(self):
         st = {"remote": {"enabled": True, "port": 8000, "host": "10.0.0.5"}}

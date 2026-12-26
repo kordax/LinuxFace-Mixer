@@ -117,7 +117,15 @@ static void check_writes(const struct ofm_backend *be, int n_ch)
 	s.out_gain[1] = 2.0f;                        /* +6 dB on unity: all the card can do */
 	s.out_gain[2] = 2.0f;                        /* +6 dB on +6 dB: held at the maximum */
 	s.out_gain[3] = 0.0f;                        /* a muted output */
+	driver_mix[0][0] = 4321;
 	driver_mix[5][7] = 1234;                     /* what another program left in the mixer */
+
+	/* status before the first sync must not claim a hardware reset */
+	reset = false;
+	n_read = 0;
+	check("initial status before first sync", be->status(h, &s, &reset), 0);
+	check("no spurious initial reset", reset, 0);
+	check("no mixer readback before first sync", n_read, 0);
 
 	/* the first sync after open writes every crosspoint, the silent ones too: the mixer is
 	 * write only and may hold anything */

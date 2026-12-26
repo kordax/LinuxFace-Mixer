@@ -30,6 +30,7 @@
 #define SRC_PLAYBACK   0x100
 #define TIMEOUT_MS     500
 #define NO_NODE        (-1)
+#define DFU_N_SRC      (DFU_N_IN + DFU_N_PLAY)
 
 /* longest command list: reset every node, then route + gain for every node */
 #define MAX_CMDS       (3 * DFU_MAX_NODES)
@@ -38,9 +39,9 @@ struct dfu {
 	libusb_context *ctx;
 	libusb_device_handle *h;
 
-	int16_t node[OFM_N_OUT][OFM_N_SRC];     /* node index per crosspoint, or NO_NODE */
-	uint16_t sent[OFM_N_OUT][OFM_N_SRC];    /* encoded gain last sent per crosspoint */
-	uint16_t sent_out[OFM_N_OUT];
+	int16_t node[DFU_N_OUT][DFU_N_SRC];     /* node index per crosspoint, or NO_NODE */
+	uint16_t sent[DFU_N_OUT][DFU_N_SRC];    /* encoded gain last sent per crosspoint */
+	uint16_t sent_out[DFU_N_OUT];
 	int16_t free_nodes[DFU_MAX_NODES];
 	int n_free;
 
@@ -63,10 +64,10 @@ uint16_t dfu_encode_gain(float lin)
 
 static void reset_tracking(struct dfu *d)
 {
-	for (int o = 0; o < OFM_N_OUT; o++) {
-		for (int k = 0; k < OFM_N_SRC; k++) {
-			d->node[o][k] = NO_NODE;
-			d->sent[o][k] = 0;
+	for (int o = 0; o < DFU_N_OUT; o++) {
+		for (int j = 0; j < DFU_N_SRC; j++) {
+			d->node[o][j] = NO_NODE;
+			d->sent[o][j] = 0;
 		}
 		d->sent_out[o] = 0xffff; /* unknown: force a write */
 	}
@@ -230,15 +231,15 @@ static void add_cmd(struct dfu *d, uint32_t c)
 		d->cmd[d->n_cmd++] = c;
 }
 
-/* True if crosspoint o, k exists on the Digiface. */
-static bool has_crosspoint(int o, int k)
+/* Shared-memory source column for Digiface source index j (inputs 0..31, playback 32..65). */
+static int shm_src(int j)
 {
-	return o < DFU_N_OUT && (k < DFU_N_IN || (k >= OFM_N_IN && k < OFM_N_IN + DFU_N_PLAY));
+	return j < DFU_N_IN ? j : OFM_N_IN + (j - DFU_N_IN);
 }
 
-static uint32_t mixer_src(int k)
+static uint32_t mixer_src(int j)
 {
-	return k < OFM_N_IN ? (uint32_t)k : SRC_PLAYBACK + (uint32_t)(k - OFM_N_IN);
+	return j < DFU_N_IN ? (uint32_t)j : SRC_PLAYBACK + (uint32_t)(j - DFU_N_IN);
 }
 
 int dfu_sync(struct dfu *d, const float gain[OFM_N_OUT][OFM_N_SRC],
@@ -256,37 +257,37 @@ int dfu_sync(struct dfu *d, const float gain[OFM_N_OUT][OFM_N_SRC],
 	}
 
 	/* free nodes that go silent first, so they can be reused below */
-	for (int o = 0; o < OFM_N_OUT; o++) {
-		for (int k = 0; k < OFM_N_SRC; k++) {
-			int node = d->node[o][k];
-			if (node == NO_NODE || (has_crosspoint(o, k) && dfu_encode_gain(gain[o][k]) != 0))
+	for (int o = 0; o < DFU_N_OUT; o++) {
+		for (int j = 0; j < DFU_N_SRC; j++) {
+			int node = d->node[o][j];
+			if (node == NO_NODE || dfu_encode_gain(gain[o][shm_src(j)]) != 0)
 				continue;
 			add_cmd(d, (uint32_t)node << 16);
-			d->node[o][k] = NO_NODE;
-			d->sent[o][k] = 0;
+			d->node[o][j] = NO_NODE;
+			d->sent[o][j] = 0;
 			d->free_nodes[d->n_free++] = (int16_t)node;
 		}
 	}
 
-	for (int o = 0; o < OFM_N_OUT; o++) {
-		for (int k = 0; k < OFM_N_SRC; k++) {
-			uint16_t v = has_crosspoint(o, k) ? dfu_encode_gain(gain[o][k]) : 0;
-			if (v == 0 || v == d->sent[o][k])
+	for (int o = 0; o < DFU_N_OUT; o++) {
+		for (int j = 0; j < DFU_N_SRC; j++) {
+			uint16_t v = dfu_encode_gain(gain[o][shm_src(j)]);
+			if (v == 0 || v == d->sent[o][j])
 				continue;
-			int node = d->node[o][k];
+			int node = d->node[o][j];
 			if (node == NO_NODE) {
 				if (d->n_free == 0) {
 					ret = -ENOSPC;
 					continue;
 				}
 				node = d->free_nodes[--d->n_free];
-				d->node[o][k] = (int16_t)node;
+				d->node[o][j] = (int16_t)node;
 				/* a free node always has gain 0, so routing it first is silent */
 				add_cmd(d, 0x40000000u | (uint32_t)node << 16 |
-					   (uint32_t)o << 9 | mixer_src(k));
+					   (uint32_t)o << 9 | mixer_src(j));
 			}
 			add_cmd(d, (uint32_t)node << 16 | v);
-			d->sent[o][k] = v;
+			d->sent[o][j] = v;
 		}
 	}
 

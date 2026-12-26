@@ -1,0 +1,13 @@
+# Installed by scripts/install.sh or scripts/install-local.sh, which fills in the full path of the command.
+[Desktop Entry]
+Type=Application
+Name=LinuxFace Mixer
+GenericName=RME Audio Interface Mixer
+Comment=Hardware DSP mixer and routing console for RME Fireface UCX II and RME audio interfaces
+Exec="@BINDIR@/linuxface-mixer"
+Icon=linuxface-mixer
+Terminal=false
+StartupNotify=true
+StartupWMClass=linuxface-mixer
+Categories=AudioVideo;Audio;Mixer;
+Keywords=LinuxFace Mixer;LinuxMix;Openface Mixer;RME;UCX II;Fireface;Digiface;HDSPe;TotalMix;ADAT;mixer;

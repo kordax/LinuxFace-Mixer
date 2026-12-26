@@ -37,6 +37,7 @@ struct hdspe {
 	uint16_t sent[HDSPE_MAX_CH][N_SRC_MAX];
 	int routes;
 	int check_out;   /* output whose sends the next status call reads back */
+	bool synced;     /* true once the first sync has populated sent[][] */
 };
 
 uint16_t hdspe_encode_gain(float lin)
@@ -208,6 +209,8 @@ static void close_dev(void *h)
 		close(r->ctl);
 	r->ctl = r->hwdep = -1;
 	r->routes = 0;
+	r->check_out = 0;
+	r->synced = false;
 }
 
 static void destroy(void *h)
@@ -274,6 +277,8 @@ static int open_dev(void *h)
 		close_dev(r);
 		return e == -EBUSY ? DFU_STATE_BUSY : DFU_STATE_ERROR;
 	}
+	r->check_out = 0;
+	r->synced = false;
 	return DFU_STATE_ACTIVE;
 }
 
@@ -307,6 +312,13 @@ static int status(void *h, struct ofm_shm *s, bool *reset)
 						   cfg.system_sample_rate);
 	}
 	s->dev_status = cfg.system_clock_mode | (uint32_t)cfg.autosync_ref << 8;
+
+	/* Before the first sync populates sent[][], the driver holds whatever mix was left from
+	 * an earlier run, so comparing against zeroed sent[][] would log a spurious reset. */
+	if (!r->synced) {
+		*reset = false;
+		return 0;
+	}
 
 	/* The mixer can't be read from the card, but the driver's copy tells whether it was
 	 * reloaded (it zeroes the mixer) or someone else changed it. One output per call. */
@@ -347,6 +359,7 @@ static int sync_mix(void *h, struct ofm_shm *s, bool full)
 		}
 	}
 	r->routes = routes;
+	r->synced = true;
 	return 0;
 }
 

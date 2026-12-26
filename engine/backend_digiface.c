@@ -2,7 +2,9 @@
  * The RME Digiface USB as an engine backend, on top of digiface_usb.c.
  */
 #include <errno.h>
+#include <sched.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "backend.h"
 #include "digiface_usb.h"
@@ -10,6 +12,12 @@
 struct digiface {
 	struct dfu *dfu;
 	bool enabled;      /* we switched the DSP mixer on */
+	bool pending;      /* retry sync on next tick (error or seqlock contention) */
+	bool pending_full; /* full sync still needed */
+	int last_ret;      /* last sync result (0 or -ENOSPC) preserved across idle ticks */
+	uint32_t last_matrix_seq;
+	float snap_gain[OFM_N_OUT][OFM_N_SRC];
+	float snap_out[OFM_N_OUT];
 };
 
 static void *create(void)
@@ -43,6 +51,9 @@ static void close_dev(void *h)
 	struct digiface *d = h;
 	dfu_close(d->dfu);
 	d->enabled = false;
+	d->pending = false;
+	d->pending_full = false;
+	d->last_ret = 0;
 }
 
 static bool is_open(void *h)
@@ -67,15 +78,59 @@ static int status(void *h, struct ofm_shm *s, bool *reset)
 static int sync_mix(void *h, struct ofm_shm *s, bool full)
 {
 	struct digiface *d = h;
-	int r = dfu_sync(d->dfu, s->gain, s->out_gain, full);
-	if (r < 0 && r != -ENOSPC)
-		return r;
-	if (full) {
-		int e = dfu_set_mixer_enabled(d->dfu, true);
-		if (e < 0)
-			return e;
-		d->enabled = true;
+	if (full)
+		d->pending_full = true;
+	bool do_full = d->pending_full;
+	uint32_t mseq = __atomic_load_n(&s->matrix_seq, __ATOMIC_ACQUIRE);
+	if (!do_full && !d->pending && mseq == d->last_matrix_seq)
+		return d->last_ret;
+
+	/* Snapshot only the Digiface's 34 x 66 channels under the seqlock so a torn write never
+	 * reaches the DSP mixer. */
+	uint32_t snap_seq = d->last_matrix_seq;
+	bool ok = false;
+	for (int tries = 0; tries < 8; tries++) {
+		uint32_t s1 = __atomic_load_n(&s->matrix_seq, __ATOMIC_ACQUIRE);
+		if (s1 & 1u) {
+			sched_yield();
+			continue;
+		}
+		for (int o = 0; o < DFU_N_OUT; o++) {
+			memcpy(d->snap_gain[o], s->gain[o], DFU_N_IN * sizeof(float));
+			memcpy(d->snap_gain[o] + OFM_N_IN, s->gain[o] + OFM_N_IN,
+			       DFU_N_PLAY * sizeof(float));
+		}
+		memcpy(d->snap_out, s->out_gain, DFU_N_OUT * sizeof(float));
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		uint32_t s2 = __atomic_load_n(&s->matrix_seq, __ATOMIC_ACQUIRE);
+		if (s1 == s2) {
+			snap_seq = s1;
+			ok = true;
+			break;
+		}
 	}
+	if (!ok) {
+		d->pending = true;
+		return d->last_ret;
+	}
+
+	int r = dfu_sync(d->dfu, d->snap_gain, d->snap_out, do_full);
+	if (r < 0 && r != -ENOSPC) {
+		d->pending = true;
+		return r;
+	}
+	if (do_full) {
+		int e = dfu_set_mixer_enabled(d->dfu, true);
+		if (e < 0) {
+			d->pending = true;
+			return e;
+		}
+		d->enabled = true;
+		d->pending_full = false;
+	}
+	d->pending = false;
+	d->last_matrix_seq = snap_seq;
+	d->last_ret = r;
 	return r;
 }
 

@@ -94,7 +94,7 @@ class CommandsTest(unittest.TestCase):
                                    + args, cwd=REPO, env=env, capture_output=True, text=True,
                                    timeout=60)
                 self.assertEqual(p.returncode, 1, p.stderr)
-                self.assertIn(f"openface-mixer: {message}", p.stderr)
+                self.assertIn(f"linuxface-mixer: {message}", p.stderr)
 
 
 class FakeWindow:

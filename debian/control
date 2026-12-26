@@ -1,0 +1,52 @@
+Source: linuxface-mixer
+Section: sound
+Priority: optional
+Maintainer: LinuxFace Mixer Contributors <linuxface-mixer@users.noreply.github.com>
+Rules-Requires-Root: no
+Standards-Version: 4.7.0
+Build-Depends:
+ debhelper-compat (= 13),
+ dh-python,
+ libpipewire-0.3-dev,
+ libusb-1.0-0-dev,
+ pkgconf | pkg-config,
+ python3:any
+Homepage: https://github.com/kordax/LinuxFace-Mixer
+
+Package: linuxface-mixer
+Architecture: any
+Provides: openface-mixer, linuxmix
+Replaces: openface-mixer, linuxmix
+Depends:
+ ${misc:Depends},
+ ${python3:Depends},
+ ${shlibs:Depends},
+ alsa-utils,
+ hicolor-icon-theme,
+ pulseaudio-utils,
+ python3 (>= 3.10),
+ python3-pyside6.qtnetwork,
+ python3-pyside6.qtqml,
+ python3-pyside6.qtquick,
+ python3-pyside6.qtsvg,
+ python3-pyside6.qtwidgets
+Recommends:
+ pipewire,
+ pipewire-bin,
+ pipewire-pulse,
+ udev,
+ wireplumber
+Suggests:
+ python3-rtmidi
+Description: Hardware DSP mixer and routing console for RME audio interfaces
+ LinuxFace Mixer (fork of Openface Mixer) provides a TotalMix-style
+ hardware DSP mixing, routing, preamp, Room EQ, effects, Control Room
+ monitoring, and PipeWire Desktop Audio console with a Qt 6.12 QML GPU
+ console for RME audio interfaces on Linux.
+ .
+ Based on Openface Mixer by Thomas Nelson (MIT license):
+ https://github.com/thomas-nelson23/Openface-Mixer
+ .
+ Supported interfaces include RME Fireface UCX II, Fireface 802, UFX,
+ UFX II, UFX III, UFX+, Fireface 800/400, Digiface USB, and HDSPe PCIe
+ cards (RayDAT, AIO, AIO Pro, AES).
