@@ -1,4 +1,4 @@
-# Owner-only CI: linting, C protocol tests, and QML/Python tests run on Beget (linuxface-mixer-ci);
+# Owner-only CI: linting, C protocol tests, and QML/Python tests run on the self-hosted runner (linuxface-mixer-ci);
 # full PipeWire/libusb engine build and all C tests run on ubuntu-24.04. Pull request triggers are disabled.
 name: CI
 
@@ -16,8 +16,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  beget-checks:
-    name: Lint, C tests and QML tests on Beget
+  ci-checks:
+    name: Lint, C tests and QML tests
     if: >-
       ${{ vars.USE_SELF_HOSTED == 'true' &&
           github.repository_id == '1512791478' &&
@@ -33,7 +33,7 @@ jobs:
       - name: Security and workflow lint
         run: |
           gitleaks dir --redact --no-banner .
-          /opt/go1.27.5/bin/go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 .github/workflows/ci.yml
+          go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 .github/workflows/ci.yml
       - name: Check shell scripts
         run: |
           bash -n scripts/install.sh scripts/install-local.sh scripts/uninstall.sh scripts/get.sh \
