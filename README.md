@@ -25,34 +25,6 @@ LinuxFace Mixer drives the interface's own internal DSP mixer directly (zero add
 
 See [docs/HARDWARE.md](docs/HARDWARE.md) for device-specific controls, effects, and notes.
 
-## Screenshots
-
-### 7 Switchable Studio Console Designs
-
-| Obsidian Vector (Default) | RME UCX II Half-Rack Faceplate |
-| :---: | :---: |
-| ![Obsidian Vector](docs/screenshots/01-obsidian-vector.png) | ![UCX II Faceplate](docs/screenshots/02-ucx2-faceplate.png) |
-
-| Copper Analog Hybrid | Cacao Espresso & Honey Gold |
-| :---: | :---: |
-| ![Copper Analog Hybrid](docs/screenshots/03-copper-analog.png) | ![Cacao Espresso](docs/screenshots/04-cacao-espresso.png) |
-
-| Horizontal Blade Rack | Switchpoint Ghost Rail |
-| :---: | :---: |
-| ![Horizontal Blade Rack](docs/screenshots/05-horizontal-blade.png) | ![Switchpoint Ghost Rail](docs/screenshots/06-switchpoint-ghost.png) |
-
-| Focus Strip + Deep DSP Inspector | System Tray Mini-Mixer |
-| :---: | :---: |
-| ![Focus Inspector](docs/screenshots/07-focus-inspector.png) | ![Tray Mini-Mixer](docs/screenshots/08-mini-mixer.png) |
-
-### Signal Analyzer, Routing Matrix and Settings
-
-| GPU DigiCheck Signal Analyzer | Routing Matrix |
-| :---: | :---: |
-| ![Signal Analyzer](docs/screenshots/09-analyzer.png) | ![Routing Matrix](docs/screenshots/10-matrix.png) |
-
-![Settings and PipeWire Desktop Audio](docs/screenshots/11-settings-desktop.png)
-
 ## Key Features
 
 - **Hardware DSP mixing & submixes:** Hardware Inputs, Software Playback, and Hardware Outputs with TotalMix-style submix selection, Trim, Cue, Mirror Submix, Fader/Mute/Solo groups, and 8 snapshot slots.
