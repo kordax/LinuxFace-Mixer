@@ -27,7 +27,7 @@ jobs:
     runs-on: linuxface-mixer-ci
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Security and workflow lint
@@ -64,10 +64,11 @@ jobs:
           "$HOME/venv/bin/python" -m pyflakes openface_mixer tests
       - name: Run offscreen QML and core Python unit tests
         run: |
+          venv_py="$HOME/venv/bin/python"
           tmp_dir="$RUNNER_TEMP/ofm-test"
           mkdir -p "$tmp_dir/home" "$tmp_dir/cfg" "$tmp_dir/run"
           HOME="$tmp_dir/home" XDG_CONFIG_HOME="$tmp_dir/cfg" XDG_RUNTIME_DIR="$tmp_dir/run" \
-            QT_QPA_PLATFORM=offscreen "$HOME/venv/bin/python" -m unittest \
+            QT_QPA_PLATFORM=offscreen "$venv_py" -m unittest \
             tests.test_qml_app tests.test_install tests.test_config tests.test_control_room \
             tests.test_engine tests.test_fx tests.test_model tests.test_ucx2 tests.test_ucx2_all_knobs \
             tests.test_presets tests.test_sinks tests.test_tray tests.test_instance \
@@ -77,10 +78,11 @@ jobs:
             tests.test_ufx tests.test_ufx3 tests.test_ufxplus
       - name: Run offscreen QML smoke test
         run: |
+          venv_py="$HOME/venv/bin/python"
           tmp_dir="$RUNNER_TEMP/ofm-smoke"
           mkdir -p "$tmp_dir/home" "$tmp_dir/cfg" "$tmp_dir/run"
           HOME="$tmp_dir/home" XDG_CONFIG_HOME="$tmp_dir/cfg" XDG_RUNTIME_DIR="$tmp_dir/run" \
-            QT_QPA_PLATFORM=offscreen "$HOME/venv/bin/python" -m openface_mixer --offscreen-test
+            QT_QPA_PLATFORM=offscreen "$venv_py" -m openface_mixer --offscreen-test
 
   engine-build:
     name: Engine build and full C tests
@@ -91,7 +93,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Install PipeWire and libusb build dependencies
